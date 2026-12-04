@@ -16,7 +16,7 @@ import chat_core as core
 
 WS = Path(os.environ.get("WS", Path(__file__).resolve().parents[1]))
 STATE_DIR = Path(os.environ.get("CHAT_CLI_DIR") or WS / ".cache/chat")
-DRAFTERS = ("none", "dspark", "dflash2", "alternate")
+DRAFTERS = ("none", "dspark", "dflash2", "alternate", "both")
 EFFORT_DEFAULT = 0.9  # High, the chat template's default (the window's default too)
 
 
@@ -38,30 +38,25 @@ def parse_effort(s):
     return v
 
 
-def default_drafter():
-    return "dflash2" if os.path.isfile(dflash2_path()) else "dspark"
-
-
-def dflash2_path():
-    return os.environ.get("CHAT_DFLASH2") or str(WS / "weights/dflash2/model.safetensors")
-
-
-def engine_command(drafter, copy):
+def engine_command(drafter, copy, fast_kv=False, target_head=None, width=None, dflash2=None):
     """gpu-run + chat_server, the way run.sh starts it (declares 30 GiB; the window and the CLI exclude each other)."""
-    binp = os.environ.get("CHAT_BIN") or str(WS / "target/release/examples/chat_server")
-    if not os.access(binp, os.X_OK):
-        raise EngineError(f"engine binary missing: {binp} (build it, see run.sh)")
-    have2 = os.path.isfile(dflash2_path())
-    if drafter == "none":
-        load = "none"
-    elif drafter == "dspark" or not have2:
-        load = "dspark"
-    else:
-        load = "both"  # dflash2 / alternate; both stay resident so /drafter can switch
+    helper = Path(__file__).resolve().with_name("engine-bin.sh")
+    try:
+        binp = subprocess.check_output(["bash", str(helper)], text=True).strip()
+    except subprocess.CalledProcessError as exc:
+        raise EngineError(f"unable to prepare chat engine (exit {exc.returncode})") from exc
     cmd = ["gpu-run", "--who", "cli-chat", "--why", "command-line chat (user request)", "--mem", "30", "--wait", "600",
-           "--", binp, "--drafter", load]
-    if load == "both":
-        cmd += ["--dflash2", dflash2_path()]
+           "--", binp]
+    if drafter is not None:
+        cmd += ["--drafter", "both" if drafter == "alternate" else drafter]
+    if dflash2 is not None:
+        cmd += ["--dflash2", dflash2]
+    if width is not None:
+        cmd += ["--width", str(width)]
+    if fast_kv:
+        cmd.append("--fast-kv")
+    if target_head is not None:
+        cmd += ["--target-head", target_head]
     if copy is not None:
         cmd += ["--copy", str(copy)]
     return cmd
@@ -72,13 +67,13 @@ class Chat:
 
     def __init__(self, argv, drafter, log_path=None):
         self.tok = core.Tok()
-        self.want = drafter
+        self.want = "alternate" if drafter == "both" else drafter
         self.q = queue.Queue()
         self.log = open(log_path, "ab") if log_path else None
         self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log or None,
                                      text=True, bufsize=1)
         threading.Thread(target=self._reader, daemon=True).start()
-        self.loaded, self.eng_drafter = [], "none"
+        self.loaded, self.eng_drafter, self.eng_width = [], "none", 0
         self.first, self.sent_effort, self.close_ids = True, None, []
         self.ctx = 0
         self.effort = EFFORT_DEFAULT
@@ -133,6 +128,7 @@ class Chat:
         if "drafters" in f:
             self.loaded = [] if f["drafters"] == "none" else f["drafters"].split(",")
             self.eng_drafter = f.get("active", "none")
+            self.eng_width = int(f.get("width", 0))
         if "notice" in f:
             self.notice = f["notice"].replace("_", " ")
 
@@ -145,18 +141,22 @@ class Chat:
         self.send("base")
         l = self._until("OK base")
         self.ctx = int(acc.kv(l)["len"])
-        if self.want not in ("alternate",) and self.want != self.eng_drafter:
+        if self.want is None or self.want == "alternate" and len(self.loaded) < 2:
+            self.want = self.eng_drafter
+        elif self.want != "alternate" and self.want != self.eng_drafter:
             self.set_drafter(self.want)
         self.ready = True
 
     def set_drafter(self, name):
         if name not in DRAFTERS:
             raise ValueError(f"drafter must be one of {', '.join(DRAFTERS)}")
+        if name == "both":
+            name = "alternate"
         if name == "alternate":
             if len([d for d in ("dspark", "dflash2") if d in self.loaded]) < 2:
-                raise ValueError("alternate needs both drafters loaded (serve / start without --drafter dspark|none)")
+                raise ValueError("alternate needs both drafters loaded (start with --drafter alternate)")
         elif name != "none" and name not in self.loaded:
-            raise ValueError(f"{name} is not loaded in this engine (loaded: {', '.join(self.loaded) or 'none'})")
+            raise ValueError(f"{name} is not loaded; restart with --drafter {name} or --drafter alternate")
         self.want = name
 
     def drafter_for_reply(self):
@@ -221,7 +221,8 @@ class Chat:
             d = self.drafter_for_reply()
             if self.loaded and d != self.eng_drafter:
                 self.send(f"drafter {d}")
-                self.eng_drafter = d
+                acknowledged = acc.kv(self._until("OK drafter"))
+                self.eng_drafter, self.eng_width = acknowledged["name"], int(acknowledged["width"])
         except EngineError:
             raise
         max_ans = self.max_answer if max_tokens is None else max_tokens
@@ -341,7 +342,7 @@ class Chat:
 
 # ------------------------------------------------------------------ REPL
 def make_chat(a):
-    argv = shlex.split(a.engine_cmd) if a.engine_cmd else engine_command(a.drafter, a.copy)
+    argv = shlex.split(a.engine_cmd) if a.engine_cmd else engine_command(a.drafter, a.copy, a.fast_kv, a.target_head, a.width, a.dflash2)
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     chat = Chat(argv, a.drafter, STATE_DIR / "cli-engine.log")
     if getattr(a, "max", None):
@@ -358,7 +359,7 @@ def repl(a):
         import readline  # noqa: F401  line editing for input()
     except ImportError:
         pass
-    print(f"starting the engine (drafter {a.drafter}); log: {STATE_DIR / 'cli-engine.log'}", flush=True)
+    print(f"starting the engine (drafter {a.drafter or 'engine default'}); log: {STATE_DIR / 'cli-engine.log'}", flush=True)
     chat = make_chat(a)
     try:
         chat.start()
@@ -482,7 +483,7 @@ def serve(a):
     lockf.flush()
     if sockp.exists():
         sockp.unlink()  # stale socket of a dead server (we hold the lock)
-    print(f"starting the engine (drafter {a.drafter}); log: {STATE_DIR / 'cli-engine.log'}", flush=True)
+    print(f"starting the engine (drafter {a.drafter or 'engine default'}); log: {STATE_DIR / 'cli-engine.log'}", flush=True)
     chat = make_chat(a)
     turn_lock = threading.Lock()
     stopping = threading.Event()
@@ -496,7 +497,8 @@ def serve(a):
 
     def status_obj():
         return {"ok": True, "ready": True, "pid": os.getpid(), "context_tokens": chat.ctx, "capacity": core.CAPACITY,
-                "drafter": chat.want, "loaded": chat.loaded, "effort": chat.effort, "busy": turn_lock.locked(),
+                "drafter": chat.want, "loaded": chat.loaded, "active_drafter": chat.eng_drafter, "width": chat.eng_width,
+                "effort": chat.effort, "busy": turn_lock.locked(),
                 "last_tok_s": chat.last["tok_s"] if chat.last else None}
 
     class H(socketserver.StreamRequestHandler):
@@ -713,8 +715,12 @@ def main(argv=None):
     sub = p.add_subparsers(dest="cmd")
 
     def eng(sp):
-        sp.add_argument("--drafter", choices=DRAFTERS, default=default_drafter(),
-                        help="speculative drafter (default dflash2 when its weights exist, else dspark); output does not depend on it")
+        sp.add_argument("--drafter", choices=DRAFTERS, default=None,
+                        help="choose a speculative drafter (default: engine preset; alternate and both load both drafters)")
+        sp.add_argument("--dflash2", metavar="PATH", help="optional DFlash 2 weights location")
+        sp.add_argument("--width", type=int, choices=range(1, 8), help="draft width (default: engine preset)")
+        sp.add_argument("--target-head", choices=("bf16", "fp8"), help="target output-layer precision (default fp8; bf16 uses original weights)")
+        sp.add_argument("--fast-kv", action="store_true", help="use NVFP4 far V under pressure")
         sp.add_argument("--copy", type=int, default=None, metavar="L", help="copy-proposal chain length 0..7 (default: the engine's)")
         sp.add_argument("--max", type=int, default=None, help=f"default cap on ANSWER tokens, thinking not counted (default {core.REPLY_MAX})")
         sp.add_argument("--max-thinking", type=int, default=None, metavar="M", help=f"default safety bound on thinking tokens (default {core.THINK_MAX})")

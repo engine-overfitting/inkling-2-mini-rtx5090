@@ -12,7 +12,7 @@ ids = ([t.MODEL, t.THINK] + t.encode_text("The user wants a Fibonacci helper. It
        + t.encode_text(reply) + [t.END, t.EOS])
 loaded = [d for d in os.environ.get("STUB_DRAFTERS", "dspark,dflash2").split(",") if d and d != "none"]
 active = loaded[0] if loaded else "none"
-width = {"dspark": 3, "dflash2": 5}.get(active, 0)
+width = int(os.environ.get("STUB_WIDTH", {"dspark": 3, "dflash2": 5}.get(active, 0))) if active != "none" else 0
 n = 0
 cursor = 0  # position in the canned reply: a gen continues where the last one stopped (MAX / STOP ids honoured)
 print("READY ms=1", flush=True)
@@ -25,7 +25,7 @@ for l in sys.stdin:
     elif c == "base": print(f"OK base len={n} ms=1", flush=True)
     elif c == "drafter":
         active = l.split()[1]
-        width = {"dspark": 3, "dflash2": 5}.get(active, 0)
+        width = int(os.environ.get("STUB_WIDTH", {"dspark": 3, "dflash2": 5}.get(active, 0))) if active != "none" else 0
         print(f"OK drafter name={active} width={width} len={n}", flush=True)
     elif c == "gen":
         parts = l.split()

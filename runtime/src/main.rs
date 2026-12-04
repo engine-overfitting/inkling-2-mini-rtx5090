@@ -89,6 +89,7 @@ fn config(a: &Args) -> Result<Config, String> {
         staging_chunk: a.num("chunk-mib", 32u64)?.max(64) * MIB,
         extra_fixed: vec![],
         fp8_unembed: false,
+        bf16_unembed: true,
         proj_fmt: [0; 7],
     })
 }

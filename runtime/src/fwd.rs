@@ -292,6 +292,26 @@ impl Modes {
     }
 }
 
+/// Target output weight precision. Both choices use the production fast linear kernels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ServingHead {
+    Bf16,
+    #[default]
+    Fp8,
+}
+
+impl std::str::FromStr for ServingHead {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, String> {
+        match value {
+            "bf16" => Ok(Self::Bf16),
+            "fp8" => Ok(Self::Fp8),
+            _ => Err(format!("unknown target head {value} (expected bf16 or fp8)")),
+        }
+    }
+}
+
 /// GPU time per component (CUDA events between category marks on the step's stream).
 pub struct Timer {
     events: Vec<cuda::Event>,
@@ -1644,6 +1664,7 @@ pub struct Engine {
     far_global_kv: Option<FarGlobalKv>,
     /// Task exact-kv-mode: opt-in exact-precision far KV (see ExactKv).
     exact_kv: Option<ExactKv>,
+    strict_fp8_kv: bool,
     /// Task spec-full-context-alias: the automatic alias of the default far format is armed (default on for far
     /// engines; INKLING_AUTO_ALIAS=0 or set_auto_alias(false) turns it off), and (engaged_at, engage_ms) once engaged.
     auto_alias: bool,
@@ -1686,6 +1707,7 @@ pub struct Engine {
     final_norm: u64,
     unembed: u64,
     unembed_fp8: Option<(u64, u64)>,
+    target_fp8_unembed: bool,
     embed_host: PinnedBuffer,
     embed_stage: PinnedBuffer,
     s: Scratch,
@@ -1765,13 +1787,38 @@ impl Engine {
         Self::new_image_engine(cfg, modes, StorageMode::ElasticFarNvfp4)
     }
 
+    /// Production chat and benchmark policy. Exact KV uses the existing high-pressure expert alias;
+    /// fast KV can seal old values. An optional draft reads the quantized head independently of the target.
+    pub fn new_for_serving(cfg: EngineConfig, modes: Modes, fast_kv: bool, images: bool, head: ServingHead, draft: bool) -> Result<Engine, String> {
+        if cfg.kv != Dtype::Fp8 || modes.global_attention != Arith::Fast || modes.unembedding != Arith::Fast {
+            return Err("serving requires FP8 KV, fast global attention and fast output arithmetic".into());
+        }
+        let heads = Some((head, draft));
+        let mut eng = if images {
+            Self::new_image_engine_with_heads(cfg, modes, StorageMode::ElasticFarNvfp4, heads)?
+        } else {
+            let mut eng = Self::new_internal2(cfg, Dtype::Fp8, StorageMode::ElasticFarNvfp4, true, true, heads)?;
+            eng.modes = modes;
+            eng
+        };
+        if !fast_kv {
+            eng.enable_exact_kv()?;
+            eng.strict_fp8_kv = true;
+        }
+        Ok(eng)
+    }
+
     fn new_image_engine(cfg: EngineConfig, modes: Modes, storage: StorageMode) -> Result<Engine, String> {
+        Self::new_image_engine_with_heads(cfg, modes, storage, None)
+    }
+
+    fn new_image_engine_with_heads(cfg: EngineConfig, modes: Modes, storage: StorageMode, heads: Option<(ServingHead, bool)>) -> Result<Engine, String> {
         if cfg.expert_layers != (0..N_LAYERS).collect::<Vec<_>>() {
             return Err("session images require all 24 target expert layers".into());
         }
         let mut identity = crate::session_image::computation_identity(&cfg.snapshot, modes)?;
         let swa_dtype = cfg.kv;
-        let mut eng = Self::new_internal2(cfg, swa_dtype, storage, modes.unembedding == Arith::Fast, modes.projections == Arith::Fast)?;
+        let mut eng = Self::new_internal2(cfg, swa_dtype, storage, modes.unembedding == Arith::Fast, modes.projections == Arith::Fast, heads)?;
         let after = crate::session_image::computation_identity(&eng.cfg.snapshot, modes)?;
         if after != identity { return Err("checkpoint changed while loading Engine".into()); }
         if eng.local_tiles.is_some() && modes.local_attention == Arith::Fast && eng.cfg.kv == Dtype::Fp8 {
@@ -1856,14 +1903,14 @@ impl Engine {
     }
 
     fn new_internal(cfg: EngineConfig, swa_dtype: Dtype, storage: StorageMode, default_fp8_unembed: bool) -> Result<Engine, String> {
-        Self::new_internal2(cfg, swa_dtype, storage, default_fp8_unembed, matches!(storage, StorageMode::FarNvfp4(_) | StorageMode::ElasticFarNvfp4))
+        Self::new_internal2(cfg, swa_dtype, storage, default_fp8_unembed, matches!(storage, StorageMode::FarNvfp4(_) | StorageMode::ElasticFarNvfp4), None)
     }
 
     /// `default_fp8_proj` (tasks fp8-attn-proj, proj-kind-ablation): the fast serving constructors (far-KV engines,
     /// image engines with Fast projections) store the attention projections as PROJ_DEFAULT_MIX (two-term NVFP4
     /// inputs, BF16 wo); Engine::new and the exact-capable / diagnostic constructors keep BF16. See proj_formats for
     /// the environment overrides (INKLING_FP8_PROJ, INKLING_PROJ_FMT, INKLING_PROJ_MIX).
-    fn new_internal2(cfg: EngineConfig, swa_dtype: Dtype, storage: StorageMode, default_fp8_unembed: bool, default_fp8_proj: bool) -> Result<Engine, String> {
+    fn new_internal2(cfg: EngineConfig, swa_dtype: Dtype, storage: StorageMode, default_fp8_unembed: bool, default_fp8_proj: bool, heads: Option<(ServingHead, bool)>) -> Result<Engine, String> {
         crate::util::start_mark("engine: begin");
         let oracle_enabled = storage == StorageMode::Bf16Oracle;
         let swa_quality_only = storage == StorageMode::SwaAblation;
@@ -1887,7 +1934,11 @@ impl Engine {
         // Default lean_vram to ON for far-KV serving engines, and fp8_unembed to ON for all engines
         // except explicit Arith::Exact unembedding constructors (overridable via env).
         let lean_vram = env_bool_default("INKLING_LEAN_VRAM", far_policy.is_some());
-        let fp8_unembed = env_bool_default("INKLING_FP8_UNEMBED", default_fp8_unembed);
+        let target_fp8_unembed = heads.map_or_else(
+            || env_bool_default("INKLING_FP8_UNEMBED", default_fp8_unembed),
+            |(head, _)| head == ServingHead::Fp8,
+        );
+        let fp8_unembed = target_fp8_unembed || heads.is_some_and(|(_, draft)| draft);
         let proj_fmt = proj_formats(default_fp8_proj)?;
         let fp8_proj = proj_fmt.iter().any(|&f| f != crate::engine::PROJ_BF16_FMT);
         let scratch_bytes = scratch_bytes_for(cfg.t_max as usize, cfg.capacity, &swa_stage_plan, &conv_stage_plan, lean_vram);
@@ -1912,6 +1963,7 @@ impl Engine {
             staging_chunk: 64 * MIB,
             extra_fixed: extra.clone(),
             fp8_unembed,
+            bf16_unembed: !target_fp8_unembed,
             proj_fmt,
         };
         let mut rt = Runtime::start(&rc)?;
@@ -2378,7 +2430,8 @@ impl Engine {
             kv,
             embed_norm: tp("embed_norm.weight"),
             final_norm: tp("norm.weight"),
-            unembed: if fp8_unembed { 0 } else { tp("unembed.weight") },
+            target_fp8_unembed,
+            unembed: if target_fp8_unembed { 0 } else { tp("unembed.weight") },
             unembed_fp8: if fp8_unembed { Some((rt.region_ptr(UNEMBED_FP8), rt.region_ptr(UNEMBED_FP8_SCALE))) } else { None },
             rt,
             visits: visits(),
@@ -2424,11 +2477,12 @@ impl Engine {
             cfg,
             _host: host,
             exact_kv: None,
+            strict_fp8_kv: false,
             auto_alias: std::env::var("INKLING_AUTO_ALIAS").map_or(true, |v| v != "0"),
             auto_alias_engaged: None,
         };
         // task exact-kv-mode: opt-in exact-precision far KV (INKLING_EXACT_KV=1; far-window engines only)
-        if built.far_global_kv.is_some() && std::env::var("INKLING_EXACT_KV").is_ok_and(|v| v == "1") {
+        if heads.is_none() && built.far_global_kv.is_some() && std::env::var("INKLING_EXACT_KV").is_ok_and(|v| v == "1") {
             built.enable_exact_kv()?;
         }
         crate::util::start_mark("engine: built");
@@ -2603,6 +2657,9 @@ impl Engine {
             let reserve = self.exact_kv_reserve(self.exact_kv.as_ref().unwrap().cold);
             if self.kv.elastic.kv_requests_fit(&requests, reserve) { return Ok(()); }
             if self.exact_kv_make_room(&requests)? { return Ok(()); }
+            if self.strict_fp8_kv {
+                return Err("exact FP8 KV does not fit even with all experts on the host".into());
+            }
         }
         // task spec-full-context-alias: the automatic alias of the default format. The default seal runs unchanged; before
         // each allocation it makes (a seal destination of the fixed window, or of the elastic policy once engaged; the
@@ -2959,7 +3016,10 @@ impl Engine {
     /// session or a large rollback): restore every expert to ordinary residency and detach the manager. Ok(false) if it
     /// is not engaged or the KV is still too large (nothing changes then). Idle only.
     pub fn auto_alias_release(&mut self) -> Result<bool, String> {
-        if !self.exact_kv.as_ref().is_some_and(|x| x.auto) {
+        // A caller may attach RouteDma before creating the empty Session for an image import.
+        // Only AliasOnly is the serving policy's own settled placement.
+        let serving_placement = self.strict_fp8_kv && matches!(self.residency_mode, Some(ResidencyMode::AliasOnly));
+        if !serving_placement && !self.exact_kv.as_ref().is_some_and(|x| x.auto) {
             // task alias-preload-gate: a preload that never engaged is freed too (New chat, rollback)
             if self.alias_preload.take().is_some() { eprintln!("auto alias: preload dropped at release (n={})", self.kv.n); }
             return Ok(false);
@@ -2968,7 +3028,12 @@ impl Engine {
         let _ = self.compact_kv()?;
         if !self.kv.elastic.kv_requests_fit(&[], self.exact_kv_reserve(0)) { return Ok(false); }
         self.detach_residency()?;
-        self.exact_kv = None;
+        if self.strict_fp8_kv {
+            // A new chat returns experts to the GPU and keeps the all-FP8 policy armed for its next long turn.
+            self.exact_kv.as_mut().unwrap().cold = 0;
+        } else {
+            self.exact_kv = None;
+        }
         self.auto_alias_engaged = None;
         self.alias_preload = None;
         Ok(true)
@@ -3191,6 +3256,32 @@ impl Engine {
         Ok(())
     }
 
+    /// Finish a production image import after the temporary RouteDma placement. Release the pinned
+    /// host backing whenever all experts fit. On a long import apply the same KV format as a fresh chat.
+    pub fn settle_serving_image(&mut self) -> Result<(), String> {
+        self.ensure_idle()?;
+        let _ = self.compact_kv()?;
+        if self.kv.elastic.kv_requests_fit(&[], self.exact_kv_reserve(0)) {
+            return self.detach_residency();
+        }
+        if self.strict_fp8_kv {
+            if !self.exact_kv_make_room(&[])? {
+                return Err("exact FP8 image does not fit even with all experts on the host".into());
+            }
+            return Ok(());
+        }
+        self.seal_far_history_impl(0, &mut NoEviction, true)?;
+        let _ = self.compact_kv()?;
+        if !self.auto_alias || self.kv.elastic.kv_requests_fit(&[], self.exact_kv_reserve(0)) {
+            return self.detach_residency();
+        }
+        self.auto_alias_room(&[])?;
+        if !self.auto_alias_fits(&[]) {
+            return Err("speed-mode image does not fit even with all experts on the host".into());
+        }
+        Ok(())
+    }
+
     /// Feature `prefill-far4`: run the far-NVFP4 seal now (as the next forward would).
     #[cfg(all(feature = "prefill-far4", not(feature = "far-repair")))]
     pub fn seal_far_now(&mut self) -> Result<(), String> {
@@ -3346,7 +3437,7 @@ impl Engine {
     /// pinned host FP8 originals, lse_prev, pending async worker) while keeping `fused_auto` armed.
     pub(crate) fn on_session_reset(&mut self) -> Result<(), String> {
         // task spec-full-context-alias: a new session gives the automatically aliased experts back
-        if self.exact_kv.as_ref().is_some_and(|x| x.auto) {
+        if self.strict_fp8_kv || self.exact_kv.as_ref().is_some_and(|x| x.auto) {
             if let Err(e) = self.auto_alias_release() { eprintln!("auto alias: release at session reset failed: {e}"); }
         }
         #[cfg(feature = "far-repair")]
@@ -3858,6 +3949,9 @@ impl Engine {
         self.check_session_state()?;
         let identity = self.image_identity.as_ref().ok_or("use Engine::new_for_images for persistence")?;
         let mut image = crate::session_image::validate(path,identity,&self.kv.cfg)?;
+        if self.strict_fp8_kv && image.state().extents.iter().any(|e| e.dtype != crate::kv::ExtentFormat::Fp8) {
+            return Err("INCOMPATIBLE_STATE: exact serving requires an all-FP8 session image".into());
+        }
         let mut owner = self.kv.image_import_begin(image.state().clone())?;
         self.drain_and_destroy_graphs()?;
         let before = self.boundary_stats();
@@ -4720,7 +4814,7 @@ impl Engine {
 
     fn unembed_logits(&self, x: u64, rows: usize) -> Result<(), String> {
         if rows == 0 { return Ok(()); }
-        if self.modes.unembedding == Arith::Fast {
+        if self.target_fp8_unembed && self.modes.unembedding == Arith::Fast {
             if let Some((w8, sc)) = self.unembed_fp8 {
                 let (xs, os) = (D as i64, VOCAB as i64);
                 let (n_, k_, t_, mode) = (VOCAB as i32, D as i32, rows as i32, 1i32);

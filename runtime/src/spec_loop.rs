@@ -14,7 +14,7 @@ use crate::dspark_verify::DeviceVerifier;
 use crate::fwd::{DSparkFeatureRows, Engine};
 use crate::session::{Sampling, Session, VerifiedBlock};
 use crate::copy_prop::{CopyRule, OneHotQ, Streak, SuffixIndex};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Template token ids (Inkling 2 chat template): content_thinking, content_text, end_message.
@@ -39,6 +39,16 @@ pub fn phase_after(mut ph: u8, ids: &[u32], close: bool) -> u8 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Drafter { DSpark, DFlash2 }
 
+/// Resolve an explicit or locally installed DFlash 2 checkpoint; the loader validates its digest.
+pub fn dflash2_path(explicit: Option<&Path>) -> Option<PathBuf> {
+    explicit.map(Path::to_path_buf).or_else(|| std::env::var_os("CHAT_DFLASH2").map(PathBuf::from))
+        .or_else(|| std::env::var_os("WS").map(|ws| PathBuf::from(ws).join("weights/dflash2/model.safetensors")))
+}
+
+impl Default for Drafter {
+    fn default() -> Self { Self::DFlash2 }
+}
+
 impl Drafter {
     pub fn name(self) -> &'static str {
         match self { Drafter::DSpark => "dspark", Drafter::DFlash2 => "dflash2" }
@@ -46,9 +56,8 @@ impl Drafter {
     pub fn parse(s: &str) -> Option<Drafter> {
         match s { "dspark" => Some(Drafter::DSpark), "dflash2" => Some(Drafter::DFlash2), _ => None }
     }
-    /// Default chain width. DSpark: 3 (best in 12 of 15 cells of results/2026-11-30-dflash2-engine). DFlash 2: 3 (task
-    /// spec-width-control, fable-main's review): in a five-kind session w3 beats w5 at 4k / 32k (339 vs 327, 334 vs 316
-    /// tok/s), ties at 240k / ~966k, and wins on the chat kind at all four contexts (results/2026-12-01-spec-width-control).
+    /// DFlash 2 width 3 averaged 285.116 tok/s across four contexts and eight equal-weight texts
+    /// with FP8 target/KV (width 5: 272.936). DSpark width 3 is its explicit-start baseline.
     /// The per-round controller (`drafter NAME auto`, runtime/src/width_ctl.rs) stays opt-in.
     pub fn default_width(self) -> usize {
         match self { Drafter::DSpark => 3, Drafter::DFlash2 => 3 }

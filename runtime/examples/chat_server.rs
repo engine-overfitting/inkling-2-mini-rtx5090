@@ -1,9 +1,7 @@
 //! Interactive single-session server for the desktop chat window (task chat-window).
 //!
-//! One resident Session on the production default engine: Engine::new_with_elastic_far_nvfp4 at the full
-//! 1,048,576-token capacity (FP8 near KV, sealed to the FP8-K/NVFP4-V far format under pressure, near_extents 2,
-//! lean scratch, adaptive t_max, FP8 unembed, all 24 experts resident), fast arithmetic. The session
-//! starts empty and grows turn by turn. The client
+//! One resident Session at the full 1,048,576-token capacity. Global and local KV stay FP8, the target
+//! output layer uses FP8 weights, and the engine moves cold experts to the host as the session grows. The client
 //! tokenizes and renders the chat template; this process only extends the session by token IDs and streams
 //! generated IDs back, so a turn computes just the new suffix. Line protocol on stdin / stdout (one line each):
 //!
@@ -35,8 +33,13 @@
 //!        ERR message
 //! Drafters live in arena KV units the session does not need yet. When the session needs that room the engine's automatic
 //! expert alias (task spec-full-context-alias) puts the coldest experts in host memory and the drafters stay loaded, so
-//! speculation runs to the capacity; with INKLING_AUTO_ALIAS=0 (or --keep-until N) they are unloaded instead.
-//! Usage: chat_server [--arena MIB (30700)] [--t-max N (2048)] [--drafter none|dspark|dflash2|both (none)]
+//! speculation runs to the capacity. --keep-until N forces an unload. INKLING_AUTO_ALIAS=0 also permits
+//! the speed mode to unload drafters as its room runs out.
+//! Usage: chat_server [--arena MIB (30700)] [--t-max N (2048)] [--drafter none|dspark|dflash2|both (dflash2)]
+//!        [--width N] (1..7; default: the selected drafter's measured width)
+//!        [--fast-kv] (old speed mode: FP8-K/NVFP4-V under pressure, FP8 target output layer)
+//!        [--target-head bf16|fp8] (use the original BF16 target output weights or the default FP8 weights)
+//!        [--image DIR] (resume a compatible session image; exact mode requires FP8 KV)
 //!        [--dspark-window 65536] [--dflash2 PATH (the sha256-checked DFlash 2 weights; required for dflash2 / both)]
 //!        [--claim-mib N]    (arena MiB claimed for the drafters; default: measured peak per drafter set)
 //!        [--keep-until N]   (test: unload the drafters once the session passes N tokens, earlier than their room requires)
@@ -44,11 +47,11 @@
 //!                           <= L (1..=7), match >= K, only when longer than the width; default on (L = 7) since the
 //!                           long-context no-loss check of results/2026-12-01-copy-proposer-e2e; --copy 0 = not loaded,
 //!                           the engine as before; when loaded DONE also carries copy_l= copy_rounds= copy_sub= copy_acc=)
-//!        [--copy-streak S (0)] (task copy-chain-15: S in L+1..=15 = chains of up to S tokens (a 16-row verify) after a
-//!                           fully accepted copy round on the same source alignment, else <= L; 0 = off, the default)
+//!        [--copy-streak S (15)] (task copy-chain-15: S in L+1..=15 = chains of up to S tokens (a 16-row verify) after a
+//!                           fully accepted copy round on the same source alignment, else <= L; 0 = off)
 //! With --drafter none the process behaves as before this task (same calls, same token stream).
 //! stdin EOF ends the process, so the window's death releases the GPU.
-use inkling_rt::fwd::{self, Arith, Engine, Modes};
+use inkling_rt::fwd::{self, Arith, Engine, Modes, ServingHead};
 use inkling_rt::kv::Dtype;
 use inkling_rt::session::{Sampling, Session};
 use std::collections::{BTreeMap, VecDeque};
@@ -83,9 +86,8 @@ const FIT_BYTES_PER_TOKEN: u64 = 12_700;
 const UNLOAD_MARGIN: u64 = 16_384;
 
 /// Speculative drafters of the chat (task chat-accept-tracker). They live inside the arena, in KV units claimed from
-/// its free middle (a `DevicePool` over the claim), so they use room the session does not need yet. When the session
-/// grows to where the KV needs that room, the drafters are unloaded and the claim goes back to the KV: the maximum
-/// context is the same as without drafters. They are loaded again after a New chat (reset).
+/// its free middle (a `DevicePool` over the claim). With exact KV or automatic aliasing, cold experts move to the host
+/// as the session grows. When explicit unload is selected, New chat reloads the drafters.
 #[cfg(feature = "dspark")]
 struct Spec {
     d: Option<Drafters>,
@@ -105,7 +107,7 @@ struct Spec {
 struct Spec;
 
 #[cfg(feature = "dspark")]
-struct LoadCfg { snapshot: PathBuf, window: usize, t_max: usize, dflash2: Option<PathBuf>, keep_until: Option<usize>, claim_mib: Option<u64>,
+struct LoadCfg { width: Option<usize>, snapshot: PathBuf, window: usize, t_max: usize, dflash2: Option<PathBuf>, keep_until: Option<usize>, claim_mib: Option<u64>,
     /// task copy-proposer-e2e: the copy rule to load with the drafters (l = 0: none)
     copy: inkling_rt::copy_prop::CopyRule,
     /// task copy-chain-15: the streak rule's maximum chain (0 = off)
@@ -145,10 +147,12 @@ impl Spec {
         let feat = eng.set_dspark_feature_capacity(t_max);
         let mut dspark = None;
         if self.want.contains(&"dspark") {
-            let r = match (std::env::var_os("DSPARK_READOUT_FOLDED"), std::env::var("DSPARK_READOUT_FOLD_SHA256")) {
-                (Some(f), Ok(h)) => feat.clone().and_then(|_| spec_loop::DSparkDraft::load(eng, &self.lc.snapshot, std::path::Path::new(&f), &h, self.lc.window, t_max)),
-                _ => Err("DSPARK_READOUT_FOLDED / DSPARK_READOUT_FOLD_SHA256 not set".into()),
-            };
+            let folded = std::env::var_os("DSPARK_READOUT_FOLDED").map(PathBuf::from).or_else(||
+                std::env::var_os("WS").map(|ws| PathBuf::from(ws).join(".cache/dspark-readout/folded.safetensors")));
+            let hash = std::env::var("DSPARK_READOUT_FOLD_SHA256").unwrap_or_else(|_|
+                "739a4a4e28f73a6467b134e2d90791ce285028da18dfa5a2b383d4faacf43f60".to_owned());
+            let r = folded.ok_or_else(|| "set DSPARK_READOUT_FOLDED or source env.sh".to_owned())
+                .and_then(|f| feat.clone().and_then(|_| spec_loop::DSparkDraft::load(eng, &self.lc.snapshot, &f, &hash, self.lc.window, t_max)));
             match r { Ok(x) => dspark = Some(x), Err(e) => notice = format!("dspark not loaded ({e})") }
         }
         let mut dflash2 = None;
@@ -181,15 +185,17 @@ impl Spec {
         // the shipped DSpark is the default whenever it is loaded
         if !self.active.is_some_and(|a| d.has(a)) {
             self.active = [Drafter::DSpark, Drafter::DFlash2].into_iter().find(|x| d.has(*x));
-            self.width = self.active.map_or(0, Drafter::default_width);
+            self.width = self.active.map_or(0, |d| self.lc.width.unwrap_or_else(|| d.default_width()));
         }
         let claim_mib = claim.bytes / MIB;
-        let fit = len as u64 + free0 * MIB / FIT_BYTES_PER_TOKEN;
-        let with = len as u64 + free0.saturating_sub(claim_mib) * MIB / FIT_BYTES_PER_TOKEN;
+        // Raw FP8 global extents carry 64 MiB per 4,096 rows; local rings have fixed size.
+        let bytes_per_token = if eng.exact_kv_state().is_some() { 16_384 } else { FIT_BYTES_PER_TOKEN };
+        let fit = len as u64 + free0 * MIB / bytes_per_token;
+        let with = len as u64 + free0.saturating_sub(claim_mib) * MIB / bytes_per_token;
         self.keep_until = (with.saturating_sub(UNLOAD_MARGIN) as usize).min(self.lc.keep_until.unwrap_or(usize::MAX));
         // task spec-full-context-alias: with the engine's automatic expert alias armed the drafters stay loaded; when the
         // KV needs their room the engine aliases the coldest experts instead (--keep-until still forces an unload)
-        if eng.auto_alias_on() && self.lc.keep_until.is_none() { self.keep_until = usize::MAX; }
+        if eng.auto_alias_on() || eng.exact_kv_state().is_some() { self.keep_until = self.lc.keep_until.unwrap_or(usize::MAX); }
         let mut info = format!("INFO drafters={} active={} width={} claim_mib={claim_mib} pool_used_mib={} pool_peak_mib={} dspark_mib={} dflash2_mib={} \
             arena_free_mib={free0} fit_tokens={fit} keep_until={}", loaded.join(","), self.active.map_or("none", Drafter::name), self.width,
             used as u64 / MIB, peak as u64 / MIB, d.device_bytes(Drafter::DSpark) as u64 / MIB, d.device_bytes(Drafter::DFlash2) as u64 / MIB,
@@ -229,28 +235,48 @@ fn run() -> Result<(), String> {
     let mut m = BTreeMap::new();
     let mut a = std::env::args().skip(1);
     while let Some(k) = a.next() {
-        m.insert(k.trim_start_matches("--").to_string(), a.next().ok_or("missing value")?);
+        if k == "--fast-kv" { m.insert("fast-kv".into(), "1".into()); }
+        else { m.insert(k.trim_start_matches("--").to_string(), a.next().ok_or("missing value")?); }
     }
     let num = |k: &str, d: u64| -> Result<u64, String> { m.get(k).map_or(Ok(d), |x| x.parse().map_err(|_| format!("bad --{k}"))) };
-    let drafter_arg = m.get("drafter").cloned().unwrap_or_else(|| "none".into());
-    let want: Vec<&str> = match drafter_arg.as_str() {
-        "none" => vec![], "dspark" => vec!["dspark"], "dflash2" => vec!["dflash2"], "both" => vec!["dspark", "dflash2"],
+    #[cfg(feature = "dspark")]
+    let default_drafter = Drafter::default().name();
+    #[cfg(not(feature = "dspark"))]
+    let default_drafter = "dflash2";
+    let drafter_arg = m.get("drafter").map_or(default_drafter, String::as_str);
+    let want: Vec<&str> = match drafter_arg {
+        "none" => vec![], "dspark" => vec!["dspark"], "dflash2" => vec!["dflash2"], "both" | "alternate" => vec!["dspark", "dflash2"],
         o => return Err(format!("--drafter {o}: none, dspark, dflash2 or both")),
     };
     #[cfg(not(feature = "dspark"))]
-    if !want.is_empty() { return Err("this build has no drafters (cargo --features dspark)".into()); }
+    if !want.is_empty() {
+        return Err("speculative decoding requires the dspark feature; build with cargo build --release --locked --offline --features dspark --example chat_server, or pass --drafter none for plain decoding".into());
+    }
+    #[cfg(feature = "dspark")]
+    let dflash2_path = spec_loop::dflash2_path(m.get("dflash2").map(std::path::Path::new));
+    #[cfg(feature = "dspark")]
+    if want.contains(&"dflash2") && !dflash2_path.as_deref().is_some_and(std::path::Path::is_file) {
+        return Err("DFlash 2 weights are missing: supply --dflash2 PATH or explicitly start with --drafter dspark".into());
+    }
+    #[cfg(feature = "dspark")]
+    let width = m.get("width").map(|v| v.parse::<usize>().map_err(|_| "bad --width")).transpose()?;
+    #[cfg(feature = "dspark")]
+    if width.is_some_and(|w| !(1..=spec_loop::MAX_WIDTH).contains(&w)) { return Err("--width must be 1..=7".into()); }
     let dspark_window = num("dspark-window", 65536)? as usize;
     let _ = dspark_window;
     let snapshot = PathBuf::from(std::env::var_os("INKLING_SNAPSHOT").ok_or("source main env.sh")?);
+    let fast_kv = m.contains_key("fast-kv");
+    let head: ServingHead = m.get("target-head").map(|h| h.parse()).transpose()?.unwrap_or_default();
     let modes = Modes { projections: Arith::Fast, experts: Arith::Fast, unembedding: Arith::Fast,
         global_attention: Arith::Fast, local_attention: Arith::Fast, small_ops: Arith::Fast };
+    let image = m.get("image");
     let t0 = Instant::now();
     let mut arena = num("arena", 30700)?;
     let t_max = num("t-max", 2048)? as u32;
     let mut eng = loop {
         let cfg = fwd::full_config(snapshot.clone(), Dtype::Fp8, fwd::MODEL_CONTEXT_TOKENS, t_max,
             (0..24).collect(), arena);
-        match Engine::new_with_elastic_far_nvfp4(cfg) {
+        match Engine::new_for_serving(cfg, modes, fast_kv, image.is_some(), head, !want.is_empty()) {
             Ok(e) => break e,
             // The desktop's VRAM use moves (a browser window is enough): shrink the arena to what the device has
             // (the engine needs arena + 256 MiB free) once, instead of failing to start.
@@ -264,7 +290,6 @@ fn run() -> Result<(), String> {
             Err(e) => return Err(e),
         }
     };
-    eng.modes = modes;
     let mut s = Session::new(&mut eng)?;
     let clock = Instant::now();
     let out = std::io::stdout();
@@ -273,26 +298,42 @@ fn run() -> Result<(), String> {
 
     // ---- drafters (task chat-accept-tracker): inside the arena's free KV room, unloaded when the session needs it
     #[allow(unused_mut)]
-    let mut info = format!("INFO arena_mib={arena} device_free_mib={}", free_mib(&eng));
+    let mut info = format!("INFO kv={} target_unembed={} arena_mib={arena} device_free_mib={}",
+        if fast_kv { "fp8-k-nvfp4-v-under-pressure" } else { "fp8" },
+        if head == ServingHead::Fp8 { "fp8" } else { "bf16" }, free_mib(&eng));
     #[cfg(feature = "dspark")]
     let mut spec = {
+        let copy_l = num("copy", 7)? as usize;
         let mut sp = Spec { d: None, claim: None, want: want.clone(), active: None, width: 0, auto: None, keep_until: 0, copy_l: 0,
-            lc: LoadCfg { snapshot: snapshot.clone(), window: dspark_window, t_max: t_max as usize, dflash2: m.get("dflash2").map(PathBuf::from),
+            lc: LoadCfg { width, snapshot: snapshot.clone(), window: dspark_window, t_max: t_max as usize, dflash2: dflash2_path,
                 keep_until: m.get("keep-until").and_then(|v| v.parse().ok()), claim_mib: m.get("claim-mib").and_then(|v| v.parse().ok()),
-                copy: inkling_rt::copy_prop::CopyRule { k: num("copy-k", 8)? as usize, l: num("copy", 7)? as usize },
-                copy_streak: num("copy-streak", 0)? as usize } };
+                copy: inkling_rt::copy_prop::CopyRule { k: num("copy-k", 8)? as usize, l: copy_l },
+                copy_streak: num("copy-streak", if copy_l == 0 { 0 } else { 15 })? as usize } };
         if sp.lc.copy_streak != 0 && (sp.lc.copy_streak <= sp.lc.copy.l || sp.lc.copy_streak > spec_loop::MAX_COPY) {
             return Err(format!("--copy-streak {}: {}..={} or 0", sp.lc.copy_streak, sp.lc.copy.l + 1, spec_loop::MAX_COPY));
         }
         if sp.lc.copy.l > spec_loop::MAX_WIDTH { return Err(format!("--copy {}: 1..=7", sp.lc.copy.l)); }
         sp.copy_l = sp.lc.copy.l;
         let l = sp.load(&mut eng, s.tokens.len());
+        if want.contains(&"dflash2") && !sp.d.as_ref().is_some_and(|d| d.has(Drafter::DFlash2)) {
+            return Err(format!("DFlash 2 could not load: {l}. Supply --dflash2 PATH or explicitly start with --drafter dspark"));
+        }
         info = format!("{info} {} device_free_after_mib={}", l.trim_start_matches("INFO "), free_mib(&eng));
         sp
     };
     #[cfg(not(feature = "dspark"))]
     let spec = { info += " drafters=none active=none width=0"; Spec };
     let _ = &spec;
+    if let Some(path) = image {
+        use inkling_rt::residency::{ResidencyConfig, ResidencyMode};
+        eng.attach_residency(ResidencyConfig { resident_bytes: 6144 * MIB, max_rows: t_max as usize,
+            mode: ResidencyMode::RouteDma, verify_initial_payload: false, poison_released_slots: false, poison_promotions: false })?;
+        s.attach_image(&mut eng, std::path::Path::new(path))?;
+        eng.settle_serving_image()?;
+        #[cfg(feature = "dspark")]
+        if let Some(d) = spec.d.as_mut() { d.reset_empty(eng.kv.n)?; }
+        info += &format!(" image_tokens={} frontier={}", s.tokens.len(), eng.kv.n);
+    }
     say(format!("READY ms={:.0}", t0.elapsed().as_secs_f64() * 1e3));
     say(info);
 
@@ -369,7 +410,7 @@ fn run() -> Result<(), String> {
                     // `drafter` command. The width shown is the default one until the first round.
                     let auto = rest.get(1) == Some(&"auto") && d.is_some();
                     let w = match rest.get(1) { Some(_) if auto => d.map_or(0, Drafter::default_width),
-                        Some(w) => w.parse::<usize>().map_err(|_| "bad WIDTH")?, None => d.map_or(0, Drafter::default_width) };
+                        Some(w) => w.parse::<usize>().map_err(|_| "bad WIDTH")?, None => d.map_or(0, |d| spec.lc.width.unwrap_or_else(|| d.default_width())) };
                     if d.is_some() && !(1..=spec_loop::MAX_WIDTH).contains(&w) { return Err(format!("width {w} outside 1..=7")); }
                     spec.active = d;
                     spec.width = w;
@@ -401,7 +442,9 @@ fn run() -> Result<(), String> {
                     eng.auto_alias_state().map_or("none".to_string(), |a| format!("{}@{}", a.aliased, a.engaged_at)));
                 #[cfg(not(feature = "dspark"))]
                 let dr = String::new();
-                let dr = format!("{dr} alias_host_mib={}", eng.auto_alias_host_bytes() / MIB);
+                let dr = format!("{dr} cold_experts={} alias_host_mib={} pinned_expert_mib={} packed_kv_bytes={}",
+                    eng.exact_kv_state().map_or(0, |s| s.0), eng.auto_alias_host_bytes() / MIB,
+                    eng.residency_stats().map_or(0, |r| r.pinned_bytes / MIB), eng.far_kv_stats().map_or(0, |k| k.nvfp4_bytes));
                 say(format!("STATS len={} kv_n={} arena_free_mib={} device_free_mib={}{dr}", s.tokens.len(), eng.kv.n, arena_free_mib(&eng), free_mib(&eng)));
                 Ok(())
             }
@@ -552,5 +595,9 @@ fn append_tapped(s: &mut Session, eng: &mut Engine, d: &mut Drafters, toks: &[u3
 }
 
 fn main() {
-    if let Err(e) = run() { eprintln!("chat_server: {e}"); std::process::exit(1); }
+    if let Err(e) = run() {
+        let _ = writeln!(std::io::stdout(), "ERR {}", e.replace('\n', " "));
+        eprintln!("chat_server: {e}");
+        std::process::exit(1);
+    }
 }

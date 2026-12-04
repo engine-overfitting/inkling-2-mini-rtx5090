@@ -14,17 +14,33 @@ measured on this card.
   the device code is compiled ahead of time by `nvcc` for `sm_120a` and embedded in the binary.
 - The unit of state is a **session** (token log, global KV, sliding-window KV, conv state) that stays resident on the
   GPU. A request is a diff against it, so nothing is prefilled twice. Batch size is one by design.
-- 1M tokens fit beside the 18.8 GiB of weights because far-away KV is stored at lower precision (FP8 keys, 4-bit
-  NVFP4 values) and, only when the next allocation would otherwise fail, the coldest experts are read from host memory.
+- 1M tokens fit beside the 18.8 GiB of weights: keys and values stay FP8 for the whole session, and when the card
+  fills the coldest experts are read from pinned host memory instead. A faster option (`--fast-kv`) stores far-away
+  values as 4-bit NVFP4 at a small, measured quality cost.
 - Speculative decoding with **exact** verification: a drafter proposes a few tokens, one multi-row step of the real
-  model verifies them, and the output distribution is the model's own. Two drafters (the checkpoint's DSpark head and,
-  optionally, DFlash 2) plus a copy proposal that reuses text already in the session.
+  model verifies them, and the output distribution is the model's own. Two drafters (DFlash 2, the default, and the
+  checkpoint's own DSpark head) plus a copy proposal that reuses text already in the session.
 
 ## Where it stands (measured on this card)
 
-Single sequence, T = 1, tok/s. "Plain" is without speculation. The speculative columns are ranges over four kinds of
-English text (chat is the slowest, code or reasoning the fastest), three seeds, best of chain width 3 / 5 per kind.
-vLLM is the same checkpoint on the same card; its speculative column is vLLM's own DSpark.
+Single sequence, T = 1, tok/s.
+
+**The default configuration** (since 2026-12-04): FP8 keys and values throughout, FP8 output layer, DFlash 2 at
+width 3, copy chains of 7 with a 15-token streak. Mean over eight kinds of English text, including ones that quote,
+extract from and edit text already in the session:
+
+| context | default (width 3) | width 5 |
+|---|---:|---:|
+| ~4k | 488.5 | 428.2 |
+| ~240k | 340.8 | 337.4 |
+| ~966k | 170.2 | 177.3 |
+| ~1.046M | 141.0 | 148.8 |
+
+**Against vLLM**, on four kinds of text without copy-heavy prompts (measured 2026-12-01, before the default changed;
+at ~966k these rows used NVFP4 far values, today's `--fast-kv`). "Plain" is without speculation; the speculative
+columns are ranges over the four kinds (chat is the slowest, code or reasoning the fastest), three seeds, best of
+width 3 / 5 per kind. vLLM is the same checkpoint on the same card with its own DSpark. The two tables use different
+prompt sets and are not comparable with each other.
 
 | context | plain | + DSpark | + DFlash 2 | vLLM plain | vLLM + DSpark |
 |---|---:|---:|---:|---:|---:|
@@ -33,16 +49,17 @@ vLLM is the same checkpoint on the same card; its speculative column is vLLM's o
 | 240k | 155.9 | 226.1 – 278.6 | 269.0 – 346.1 | 121.4 | 153.5 – 253.2 |
 | ~966k | 87.2 | 139.2 – 204.2 | 161.4 – 252.3 | does not fit | does not fit |
 
-- At ~1.04M tokens in the chat with both drafters loaded: plain 79.5 – 81.2, DSpark 142.6 – 146.8, DFlash 2
-  171.3 – 174.0 tok/s. The maximum context is 1,048,576 tokens with or without a drafter.
-- Replies that repeat text from the session (quoting, extracting, editing code) are faster still, because copied
+- The maximum context is 1,048,576 tokens, with a drafter loaded.
+- Replies that repeat text from the session (quoting, extracting, editing code) are the fastest, because copied
   tokens are verified 16 rows at a time: code-edit answers reach about 1,000 tok/s at ~3k of context.
+- DFlash 2 at width 3 has the best mean, not the best number everywhere: DSpark is faster on 12 of the 32
+  text × context cells of the first table (summaries at every length). `--drafter dspark` selects it.
 - Prefill: 262k tokens in 32.0 s, 1,048,000 tokens in 247.4 s.
-- Process start to ready: 2.35 s with both drafters, 1.99 s with none (warm page cache).
+- Process start to ready: about 2 s (warm page cache).
 - Quality at ~950k tokens, as KL of the next-token distribution relative to the noise floor (what a one-ulp
-  perturbation of the embeddings produces; two correct implementations never agree better than 1.0x): the default
-  far format (FP8 K + NVFP4 V) is **1.21 – 1.24x**; an opt-in all-FP8 mode is at the floor and 13 – 17 % slower with
-  speculation on.
+  perturbation of the embeddings produces; two correct implementations never agree better than 1.0x). The default's
+  KV is exact; its FP8 output layer adds **0.009x** the floor (5 of 3,072 top-1 changes), and `--target-head bf16`
+  matches the reference byte for byte. `--fast-kv` is at **1.21 – 1.24x**.
 
 How these numbers were taken, what each optimization contributed and what was tried and rejected:
 [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md).
@@ -69,10 +86,14 @@ bash chat/run.sh                                     # desktop window (PySide6) 
 
 - The engine preallocates a ~30 GiB arena, so close other GPU applications first. On a desktop the compositor and a
   browser usually hold 0.75 – 1 GiB; the engine shrinks its arena if less is free.
-- `--drafter none|dspark|dflash2|both` chooses the drafter. DFlash 2 is a third-party drafter and is not downloaded
-  by anything here: put its `model.safetensors` at `weights/dflash2/` (or point `CHAT_DFLASH2` at it) and it is used;
-  without it the engine runs DSpark from the checkpoint's own `mtp.safetensors`.
-- `--copy 0` turns the copy proposal off. Replies do not depend on any of these switches, only the speed does.
+- The default drafter is DFlash 2, a third-party model
+  ([incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)) that nothing here downloads:
+  put its `model.safetensors` at `weights/dflash2/` (or point `CHAT_DFLASH2` at it). Without that file the chat
+  scripts start the engine with DSpark, from the checkpoint's own `mtp.safetensors`, and say so.
+- `--drafter dflash2|dspark|alternate|none` and `--width N` choose the drafter and chain width; `--copy 0` turns the
+  copy proposal off. Replies do not depend on these switches, only the speed does.
+- `--fast-kv` stores far values as NVFP4 under memory pressure (faster near 1M, 1.21 – 1.24x the noise floor);
+  `--target-head bf16` uses the original output layer.
 - Benchmarks: `target/release/examples/dspark_loop --help` (decode, with and without speculation) and
   `verify_rows` (cost of a verify step by row count). Start GPU jobs through `scripts/gpu-run`, see below.
 - More: [chat/README.md](chat/README.md).

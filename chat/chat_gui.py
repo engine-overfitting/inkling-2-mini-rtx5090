@@ -224,6 +224,8 @@ class Window(QWidget):
         self.q = queue.Queue()
         self.files = []  # [(name, text, ntokens)]
         self.ready = self.busy = self.ingesting = False
+        self.engine_loaded = False
+        self.startup_error = None
         self.first = True
         self.sent_effort = None
         self.close_ids = []
@@ -554,9 +556,10 @@ class Window(QWidget):
     def handle(self, l):
         if l == "EXIT":
             self.ready = self.busy = False
-            self.set_status("Engine process exited (see .cache/chat/gui.log). Close this window and start it again.")
+            self.set_status(self.startup_error or "Engine process exited (see .cache/chat/gui.log). Close this window and start it again.")
             self.update_buttons()
         elif l.startswith("READY"):
+            self.engine_loaded = True
             self.set_status("Engine loaded; preparing the system prompt …")
             self.cmd("append " + " ".join(map(str, self.tok.base)))
             self.phase = "append0"
@@ -627,6 +630,9 @@ class Window(QWidget):
             self.token(int(p[1]), int(p[2]), int(p[3]))
         elif l.startswith("DONE"):
             self.done(l)
+        elif l.startswith("ERR") and not self.engine_loaded:
+            self.startup_error = l[4:]
+            self.set_status(self.startup_error)
         elif l.startswith("ERR"):
             self.err(l[4:])
 

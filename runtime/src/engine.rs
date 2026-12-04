@@ -51,8 +51,10 @@ pub struct Config {
     /// Fixed regions supplied by the caller (the KV manager's tables and rings, engine scratch).
     /// When non-empty they replace the placeholder ring regions of slice 1.
     pub extra_fixed: Vec<(String, u64)>,
-    /// Task fp8-unembed: drop the BF16 unembed.weight copy and store per-row FP8 E4M3 + FP32 scale in the arena.
+    /// Allocate an E4M3 head with per-row scales for the target or drafter.
     pub fp8_unembed: bool,
+    /// Keep the original output weight when the target uses BF16.
+    pub bf16_unembed: bool,
     /// Task fp8-attn-proj / proj-kind-ablation: storage format of each projection kind (PROJ_NAMES order:
     /// q, r, gate, sink, k, v, o): PROJ_BF16 (resident BF16), PROJ_FP8 (e4m3 + f32 row scale) or PROJ_NV4X2.
     pub proj_fmt: [u8; 7],
@@ -116,7 +118,7 @@ impl Runtime {
         }
         let resident: Vec<&TensorInfo> = model::resident_tensors(&header)
             .into_iter()
-            .filter(|t| !(cfg.fp8_unembed && t.name == "model.llm.unembed.weight"))
+            .filter(|t| !(!cfg.bf16_unembed && t.name == "model.llm.unembed.weight"))
             .filter(|t| proj_kind_of(&t.name).map_or(true, |k| cfg.proj_fmt[k] == PROJ_BF16_FMT))
             .collect();
         let resident_bytes = resident.iter().map(|t| t.bytes).sum();

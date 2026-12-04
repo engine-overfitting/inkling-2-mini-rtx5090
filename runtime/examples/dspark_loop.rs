@@ -4,27 +4,27 @@
 //!
 //!   --mode prefill --ctx 4096 --doc tokens.u32   fresh Engine; a document prefix of ctx - |prompt| real
 //!                                                tokens, then the prompt (all rows feed the draft)
-//!   --mode image --image DIR [--far 1]           attach a session image (fp8, or far NVFP4 with 16 near
-//!                                                extents); the prompt is appended after the document and
-//!                                                only the prompt rows feed the draft (partial draft history),
-//!                                                unless --conv 1: the prompt is a conversation tail that
-//!                                                fills the whole draft window (bytes-per-token-1m's long cell)
+//!   --mode image --image DIR                  attach the all-FP8 document and append the prompt;
+//!                                                use --feed for a warm draft history.
+//!   --fast-kv                                  allow FP8 K / NVFP4 V under pressure (old speed mode)
+//!   --target-head bf16|fp8                    target weight (default FP8, BF16 for the original output weight)
+//!   --drafter alternate --dflash2 PATH         both drafts resident, one seeded uniform choice per reply
 //!   --mode synth --trials N --k 3                controlled distribution check of the device decision
 //!                                                (synthetic p / q rows, no model)
 //!   --prompts a.u32,b.u32 --names a,b --seeds 1,2,3 --widths 0,3,5,7 --max-new 512 --window 16384
 //!   --verify device|host  --out DIR
 //!   --widths ...,98                    task spec-width-control: width chosen per round (width_ctl.rs); --ctl-carry 1
-//!   --drafter dflash2 --dflash2 PATH   task dflash2-engine: the DFlash 2 draft (third-party weights, sha256-checked)
-//!                                       instead of DSpark; DSpark stays the default and nothing of DFlash 2 loads without it
-//!   --copy-ls 0,7 --copy-k 8 --copy-chain 64   task copy-proposer-e2e: per cell also each copy setting L (0 = off, the
-//!                                       default): a round whose session log has a suffix match of length >= K proposes
+//!   --drafter dflash2 --dflash2 PATH   DFlash 2 is the serving default. Its local weights are SHA-256 checked.
+//!                                       Use --drafter dspark or --drafter alternate for explicit comparison arms.
+//!   --copy-ls 0,7 --copy-k 8 --copy-chain 64   task copy-proposer-e2e: per cell also each copy setting L (0 = off): a round whose session log has a suffix match of length >= K proposes
 //!                                       the up-to-L following tokens with a one-hot q (existing exact verifier, no
-//!                                       draft that round); otherwise the drafter as configured. L <= 7.
+//!                                       draft that round); otherwise the drafter as configured. Default: L=15 with streak.
 //!                                       --copy-longer 1 (default): only when the chain is longer than the width.
 //!                                       Task copy-chain-15: L <= 15 (16-row verify). --copy-streak 1: an arm with L > 7
 //!                                       uses the streak rule (chains of up to L only after a fully accepted copy round on
-//!                                       the same source alignment, else <= 7); --copy-streak 0 (default): chains of up to L
+//!                                       the same source alignment, else <= 7); --copy-streak 0: chains of up to L
 //!                                       in every copy round (L > 7 is then a research arm).
+//!   --counterbalance 1                 vary width/copy order by reply to balance warm-up and first-order carryover
 //!   --cell-gap-ms G --cell-cool-c C    task copy-chain-15: idle G ms before every cell, then until the card is <= C deg
 //!                                       (at most 60 s more): duty cycle for long holds, outside every timed region
 //! Width 0 = plain decode (Session::generate). Output: DIR/rounds.tsv, DIR/cells.jsonl (and synth.json).
@@ -34,7 +34,7 @@ use inkling_rt::dspark_query::DSparkQuery;
 use inkling_rt::dspark_readout::DSparkReadout;
 use inkling_rt::dspark_verify::DeviceVerifier;
 use inkling_rt::dflash2::DFlash2;
-use inkling_rt::fwd::{full_config, Arith, Engine, Modes, MODEL_CONTEXT_TOKENS, VOCAB};
+use inkling_rt::fwd::{full_config, Arith, Engine, Modes, ServingHead, MODEL_CONTEXT_TOKENS, VOCAB};
 use inkling_rt::kv::Dtype;
 use inkling_rt::residency::{ResidencyConfig, ResidencyMode};
 use inkling_rt::session::sampled_verify::{DECIDE_NS, DEVICE_PARITY, DEVICE_PIT};
@@ -357,27 +357,69 @@ fn synth(a: &Args) -> Result<(), String> {
 fn parity_env() -> bool { std::env::var_os("INKLING_DSPARK_PARITY").is_some_and(|v| v == "1") }
 
 // ------------------------------------------------------------------ the model runs
-struct Draft { ctx: DSparkContext, query: Option<DSparkQuery>, readout: Option<DSparkReadout>, ver: DeviceVerifier,
-    /// task dflash2-engine: --drafter dflash2 replaces the DSpark context / query / readout by the DFlash 2 draft
+struct Draft { ctx: Option<DSparkContext>, query: Option<DSparkQuery>, readout: Option<DSparkReadout>, ver: DeviceVerifier,
     dfl: Option<DFlash2> }
-enum CtxSave { D(inkling_rt::dspark_context::ContextSave), F(inkling_rt::dflash2::DFlash2Save) }
+
+struct CtxSave {
+    dspark: Option<inkling_rt::dspark_context::ContextSave>,
+    dflash2: Option<inkling_rt::dflash2::DFlash2Save>,
+}
 impl Draft {
     fn append(&mut self, f: &inkling_rt::fwd::DSparkFeatureRows<'_>, rows: usize) -> Result<(), String> {
-        match self.dfl.as_mut() { Some(x) => x.append(f, rows), None => self.ctx.append(f, rows).map(|_| ()) }
+        if let Some(d) = &mut self.ctx { d.append(f, rows)?; }
+        if let Some(d) = &mut self.dfl { d.append(f, rows)?; }
+        Ok(())
     }
     fn reset_empty(&mut self, p: u64) -> Result<(), String> {
-        match self.dfl.as_mut() { Some(x) => x.reset_empty(p), None => self.ctx.reset_empty(p) }
+        if let Some(d) = &mut self.ctx { d.reset_empty(p)?; }
+        if let Some(d) = &mut self.dfl { d.reset_empty(p)?; }
+        Ok(())
     }
     fn save(&self) -> Result<CtxSave, String> {
-        Ok(match self.dfl.as_ref() { Some(x) => CtxSave::F(x.save()?), None => CtxSave::D(self.ctx.save()?) })
+        Ok(CtxSave {
+            dspark: self.ctx.as_ref().map(DSparkContext::save).transpose()?,
+            dflash2: self.dfl.as_ref().map(DFlash2::save).transpose()?,
+        })
     }
     fn restore(&mut self, s: &CtxSave) -> Result<(), String> {
-        match (self.dfl.as_mut(), s) {
-            (Some(x), CtxSave::F(s)) => x.restore(s),
-            (None, CtxSave::D(s)) => self.ctx.restore(s),
-            _ => Err("draft save of the other drafter".into()),
-        }
+        if let (Some(d), Some(saved)) = (&mut self.ctx, &s.dspark) { d.restore(saved)?; }
+        if let (Some(d), Some(saved)) = (&mut self.dfl, &s.dflash2) { d.restore(saved)?; }
+        Ok(())
     }
+}
+
+/// Alternate in chat draws one of the two resident drafters per reply. Key the uniform draw
+/// by benchmark prompt and seed so width, copy policy, target head and context have matched assignments.
+fn alternate_uses_dflash(prompt: usize, seed: u64) -> bool {
+    let mut z = seed.wrapping_add((prompt as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    (z ^ (z >> 31)) & 1 != 0
+}
+
+/// Williams order balances both ordinal position and first-order carryover across replies.
+/// For an odd number of conditions the second cycle reverses the first.
+fn cell_order(conditions: &[(usize, usize)], reply: usize, balanced: bool) -> Vec<(usize, usize)> {
+    if !balanced || conditions.len() < 2 { return conditions.to_vec(); }
+    let n = conditions.len();
+    let mut row: Vec<_> = (0..n).map(|i| {
+        let offset = if i % 2 == 0 { n - i / 2 } else { i.div_ceil(2) };
+        conditions[(reply % n + offset) % n]
+    }).collect();
+    if n % 2 == 1 && reply / n % 2 == 1 { row.reverse(); }
+    row
+}
+
+#[test]
+fn four_condition_sweep_balances_period_and_carryover() {
+    let conditions = [(3, 7), (3, 15), (5, 7), (5, 15)];
+    let rows: Vec<_> = (0..4).map(|i| cell_order(&conditions, i, true)).collect();
+    for column in 0..4 {
+        let values: std::collections::HashSet<_> = rows.iter().map(|r| r[column]).collect();
+        assert_eq!(values.len(), 4);
+    }
+    let pairs: std::collections::HashSet<_> = rows.iter().flat_map(|r| r.windows(2).map(|p| (p[0], p[1]))).collect();
+    assert_eq!(pairs.len(), 12);
 }
 
 fn run() -> Result<(), String> {
@@ -392,7 +434,13 @@ fn run() -> Result<(), String> {
     let names: Vec<String> = a.get("names")?.split(',').map(String::from).collect();
     if names.len() != prompts.len() { return Err("--names must match --prompts".into()); }
     let seeds: Vec<u64> = list(&a.get("seeds")?)?;
-    let widths: Vec<usize> = list(&a.get("widths")?)?;
+    let dflash_path = spec_loop::dflash2_path(a.0.get("dflash2").map(Path::new));
+    let preferred = spec_loop::Drafter::default();
+    let drafter = a.or("drafter", preferred.name().to_owned())?;
+    let default_width = if drafter == "none" { 0 } else {
+        spec_loop::Drafter::parse(&drafter).unwrap_or(preferred).default_width()
+    };
+    let widths: Vec<usize> = list(&a.or("widths", default_width.to_string())?)?;
     let max_new: usize = a.or("max-new", 512)?;
     if max_new == 0 { return Err("--max-new must be positive".into()); }
     // Opt in with --max-thinking N: --max-new then budgets the answer alone.
@@ -408,14 +456,28 @@ fn run() -> Result<(), String> {
     let graph: bool = a.or::<u32>("graph", 1)? == 1;
     let host_verify = a.or("verify", "device".to_string())? == "host";
     let conv: bool = a.or::<u32>("conv", 0)? == 1;
-    let far: bool = a.or::<u32>("far", 0)? == 1;
+    let (dspark, dflash) = match drafter.as_str() {
+        "dspark" => (true, false),
+        "dflash2" => (false, true),
+        "alternate" => (true, true),
+        "none" if widths.iter().all(|&w| w == 0) => (false, false),
+        other => return Err(format!("invalid --drafter {other} (dspark, dflash2, alternate, or none with width 0)")),
+    };
+    if dflash && !dflash_path.as_deref().is_some_and(Path::is_file) {
+        return Err("DFlash 2 weights are missing: provide --dflash2 PATH or start with --drafter dspark".into());
+    }
+    let fast_kv = a.or::<u32>("fast-kv", 0)? == 1;
+    let head: ServingHead = a.0.get("target-head").map(|value| value.parse()).transpose()?.unwrap_or_default();
+    let far = a.or::<u32>("far", 0)? == 1;
     // --costs c0,c1,..,c7: measured ms per round of width w at this context (c0 = plain step); for width 99
     let costs: Vec<f64> = list(&a.or("costs", String::new())?)?;
     if widths.contains(&ADAPTIVE) && costs.len() != 8 { return Err("width 99 (adaptive) needs --costs c0..c7".into()); }
     let out = PathBuf::from(a.get("out")?);
     fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     // task copy-proposer-e2e: copy settings alternate inside each (prompt, seed, width); [0] = the default path only
-    let copy_ls: Vec<usize> = list(&a.or("copy-ls", "0".to_string())?)?;
+    let copy_ls: Vec<usize> = list(&a.or("copy-ls", "15".to_string())?)?;
+    let counterbalance = a.or::<u32>("counterbalance", 0)? == 1;
+    let conditions: Vec<_> = widths.iter().flat_map(|w| copy_ls.iter().map(move |l| (*w, *l))).collect();
     let copy_k: usize = a.or("copy-k", 8)?;
     let copy_chain: usize = a.or("copy-chain", 64)?;
     // --copy-longer 1 (default): copy only when the chain is longer than the drafter's chain this round (at width 7 with
@@ -423,8 +485,8 @@ fn run() -> Result<(), String> {
     let copy_longer: bool = a.or::<u32>("copy-longer", 1)? == 1;
     if copy_ls.iter().any(|&l| l > spec_loop::MAX_COPY) { return Err("--copy-ls: L <= 15 (16-row verify)".into()); }
     // task copy-chain-15: --copy-streak 1 = arms with L > 7 use the streak rule (copy_prop::Streak, base 7)
-    let copy_streak_flag = a.get("copy-streak").is_ok();
-    let copy_streak: bool = a.or::<u32>("copy-streak", 0)? == 1;
+    let copy_streak_flag = !a.0.contains_key("copy-ls") || a.0.contains_key("copy-streak");
+    let copy_streak: bool = a.or::<u32>("copy-streak", u32::from(!a.0.contains_key("copy-ls")))? == 1;
     let cell_gap_ms: u64 = a.or("cell-gap-ms", 0u64)?;
     let cell_cool_c: u32 = a.or("cell-cool-c", 0u32)?;
     let copy_on = copy_ls.iter().any(|&l| l > 0);
@@ -432,28 +494,35 @@ fn run() -> Result<(), String> {
     let prof = std::env::var_os("INKLING_DSPARK_PROF").is_some_and(|v| v == "1");
     let mut prof_ms = [0f64; 3];
     let snapshot = PathBuf::from(std::env::var_os("INKLING_SNAPSHOT").ok_or("source env")?);
-    let folded = PathBuf::from(std::env::var_os("DSPARK_READOUT_FOLDED").ok_or("DSPARK_READOUT_FOLDED")?);
-    let sha = std::env::var("DSPARK_READOUT_FOLD_SHA256").map_err(|e| e.to_string())?;
+    let folded = || -> Result<(PathBuf, String), String> {
+        let path = std::env::var_os("DSPARK_READOUT_FOLDED").map(PathBuf::from).or_else(||
+            std::env::var_os("WS").map(|ws| PathBuf::from(ws).join(".cache/artifacts/dspark-native-readout/folded-valid-v1.safetensors"))
+        ).ok_or("set DSPARK_READOUT_FOLDED or source env.sh")?;
+        let sha = std::env::var("DSPARK_READOUT_FOLD_SHA256").unwrap_or_else(|_|
+            "739a4a4e28f73a6467b134e2d90791ce285028da18dfa5a2b383d4faacf43f60".to_owned());
+        Ok((path, sha))
+    };
     let modes = Modes { projections: Arith::Fast, unembedding: Arith::Fast, experts: Arith::Fast,
         global_attention: Arith::Fast, local_attention: Arith::Fast, small_ops: Arith::Fast };
     let image = mode == "image";
     let tmax: usize = a.or("t-max", if image { 2048 } else { 256 })?;
-    // --engine chat (task step-bus-gap-4; prefill mode only): build the target as chat_server does,
-    // Engine::new_with_elastic_far_nvfp4 at the model's full capacity (two-term NVFP4 input projections, elastic far
-    // KV), instead of Engine::new (BF16 projections). Default "new" = unchanged. t-max and arena stay as given.
-    let chat_engine = match a.or("engine", "new".to_string())?.as_str() {
-        "new" => false,
-        "chat" if !image => true,
-        "chat" => return Err("--engine chat: prefill mode only (image modes build image engines)".into()),
-        o => return Err(format!("--engine {o}: new or chat")),
+    // Explicit legacy constructors remain available for historical experiments.
+    let engine_name = a.or("engine", if a.0.contains_key("far") { "new" } else { "chat" }.to_owned())?;
+    let serving = match engine_name.as_str() {
+        "chat" => true, "new" => false, x => return Err(format!("unknown --engine {x}")),
     };
-    let capacity = if image || chat_engine { MODEL_CONTEXT_TOKENS } else { a.or("capacity", 32768u64)? };
+    if !serving && (a.0.contains_key("target-head") || fast_kv) {
+        return Err("--target-head and --fast-kv require the serving engine (omit --far and --engine new)".into());
+    }
+    let capacity = if image || serving { MODEL_CONTEXT_TOKENS } else { a.or("capacity", 32768u64)? };
     let cfg = full_config(snapshot.clone(), Dtype::Fp8, capacity, tmax as u32, (0..24).collect(), arena);
     let t0 = Instant::now();
-    let mut eng = if image && far { Engine::new_for_images_with_far_nvfp4_window(cfg, modes, a.or("near-extents", 16u32)?)? }
-        else if image { Engine::new_for_images(cfg, modes)? }
-        else if chat_engine { Engine::new_with_elastic_far_nvfp4(cfg)? } else { Engine::new(cfg)? };
-    if chat_engine { println!("ENGINE chat (new_with_elastic_far_nvfp4, capacity {MODEL_CONTEXT_TOKENS}) proj_fmt={:?}", eng.rt.proj_fmt); }
+    let mut eng = if serving { Engine::new_for_serving(cfg, modes, fast_kv, image, head, dspark || dflash)? }
+        else if image && far { Engine::new_for_images_with_far_nvfp4_window(cfg, modes, a.or("near-extents", 16u32)?)? }
+        else if image { Engine::new_for_images(cfg, modes)? } else { Engine::new(cfg)? };
+    if serving {
+        println!("ENGINE serving fast_kv={fast_kv} target_head={head:?} draft_fp8_head={} capacity={capacity} proj_fmt={:?}", eng.rt.fp8_unembed, eng.rt.proj_fmt);
+    }
     eng.modes = modes;
     let mut session = Session::new(&mut eng)?;
     // the document state every prompt starts from
@@ -477,6 +546,9 @@ fn run() -> Result<(), String> {
         // fused_generate --mode plain (the image's far tail is unsealed; without this the detach can lack arena room)
         if a.or::<u32>("repair", 0)? == 1 {
             println!("REPAIR enabled (residency stays attached)");
+        } else if serving {
+            eng.settle_serving_image()?;
+            println!("SERVING_SETTLED state(cold, events, ms)={:?}", eng.exact_kv_state());
         } else if eng.exact_kv_state().is_some() {
             // task exact-kv-mode (INKLING_EXACT_KV=1): nothing sealed; static cold alias instead of the detach
             eng.settle_exact_kv()?;
@@ -523,36 +595,40 @@ fn run() -> Result<(), String> {
     let mut lowbit = lowbit;
     // INKLING_DQ_LOWBIT_FOLD=fp8: the low-bit arm also uses a readout whose fold matrix is e4m3
     let mut lowbit_readout = if std::env::var("INKLING_DQ_LOWBIT_FOLD").ok().as_deref() == Some("fp8") {
+        let (folded, sha) = folded()?;
         Some(DSparkReadout::load_with_gpu_sampler_fold(&snapshot, &folded, &sha, true)?)
     } else { None };
     // task dflash2-engine: with --drafter dflash2 the DSpark query / readout are not loaded (resident MiB like for like)
-    // and its context is a minimal unused ring
-    let dflash = a.or("drafter", "dspark".to_string())? == "dflash2";
-    let mut wctl = if dflash { inkling_rt::width_ctl::WidthCtl::for_dflash2() } else { inkling_rt::width_ctl::WidthCtl::for_dspark() };
+    let mut ds_ctl = inkling_rt::width_ctl::WidthCtl::for_dspark();
+    let mut df_ctl = inkling_rt::width_ctl::WidthCtl::for_dflash2();
     let ctl_carry = a.or("ctl-carry", 0u32)? == 1;
-    // --drafter none (task spec-full-context-alias): no draft weights at all (plain decode only, widths 0): the maximum
-    // context without a drafter
-    let none = a.or("drafter", "dspark".to_string())? == "none";
-    if none && widths.iter().any(|&w| w != 0) { return Err("--drafter none needs --widths 0".into()); }
     let mut d = Draft {
-        ctx: DSparkContext::load(&snapshot, ContextConfig { global_window: if dflash || none { 16 } else { window }, max_rows: tmax })?,
-        query: if dflash || none { None } else { Some(DSparkQuery::load_with_window(&eng, inkling_rt::dspark_query::WFmt::from_env()?, window)?) },
-        readout: if dflash || none { None } else { Some(DSparkReadout::load_with_gpu_sampler(&snapshot, &folded, &sha)?) },
+        ctx: if dspark { Some(DSparkContext::load(&snapshot, ContextConfig { global_window: window, max_rows: tmax })?) } else { None },
+        query: if !dspark { None } else { Some(DSparkQuery::load_with_window(&eng, inkling_rt::dspark_query::WFmt::from_env()?, window)?) },
+        readout: if dspark {
+            let (folded, sha) = folded()?;
+            Some(DSparkReadout::load_with_gpu_sampler(&snapshot, &folded, &sha)?)
+        } else { None },
         ver: DeviceVerifier::load()?,
         dfl: None,
     };
     if dflash {
-        // an explicit path to the third-party weights (sha256-checked at load); there is no default location
-        let path = a.get("dflash2").map_err(|_| "--drafter dflash2 needs --dflash2 PATH (model.safetensors of incoai/Inkling-2-Mini-DFlash2)".to_string())?;
-        let f = DFlash2::load(&eng, Path::new(&path), tmax)?;
+        let path = dflash_path.as_deref().ok_or("set --dflash2 PATH for DFlash 2 weights")?;
+        let f = DFlash2::load(&eng, path, tmax).map_err(|e|
+            format!("DFlash 2 at {}: {e}; provide valid --dflash2 PATH or start with --drafter dspark", path.display()))?;
         println!("DFLASH2 fmt={:?} weight_mib={:.1} state_mib={:.1}", f.fmt, f.weight_bytes() as f64 / MIB as f64, f.state_bytes() as f64 / MIB as f64);
         d.dfl = Some(f);
     }
     if let Some(q) = d.query.as_mut() { q.allow_partial_history = true; }
+    let dspark_bytes = d.ctx.as_ref().map_or(0, |c| c.stats().device_buffer_bytes)
+        + d.query.as_ref().map_or(0, |q| q.weight_bytes() + q.scratch_bytes())
+        + d.readout.as_ref().map_or(0, DSparkReadout::gpu_buffer_bytes);
+    let dflash2_bytes = d.dfl.as_ref().map_or(0, |f| f.weight_bytes() + f.state_bytes());
+    println!("DRAFT_BUFFERS dspark_bytes={dspark_bytes} dflash2_bytes={dflash2_bytes}");
     let (free, total) = eng.rt.ctx.mem_info().map_err(|e| e.to_string())?;
     println!("READY load_s={:.1} device_used_mib={} draft_weights_mib={} graph={graph} verify={} drafter={}", t0.elapsed().as_secs_f64(),
         (total - free) as u64 / MIB, d.query.as_ref().map_or(0, |q| q.weight_bytes() + d.readout.as_ref().map_or(0, |r| r.gpu_buffer_bytes())) as u64 / MIB,
-        if host_verify { "host" } else { "device" }, if d.dfl.is_some() { "dflash2" } else { "dspark" });
+        if host_verify { "host" } else { "device" }, drafter);
     let doc = if mode == "prefill" && a.0.contains_key("doc") { Some(read_u32(Path::new(&a.get("doc")?))?) } else { None };
     let ctx_len: usize = a.or("ctx", 4096)?;
     let doc_snap = if image { Some(session.snapshot(&mut eng)?.0) } else { None };
@@ -629,11 +705,13 @@ fn run() -> Result<(), String> {
             Some(ix)
         } else { None };
         let prompt_log_len = session.tokens.len();
-        for &seed0 in &seeds {
+        for (si, &seed0) in seeds.iter().enumerate() {
             // --seed-stride S: prompt i uses seed + i*S (distinct randomness per prompt for the PIT check)
             let seed = seed0 + pi as u64 * a.or("seed-stride", 0u64)?;
-            for &width in &widths {
-            for &copy_l in &copy_ls {
+            let active_dflash = dflash && (!dspark || alternate_uses_dflash(pi, seed));
+            let active_drafter = if active_dflash { "dflash2" } else if dspark { "dspark" } else { "none" };
+            let wctl = if active_dflash { &mut df_ctl } else { &mut ds_ctl };
+            for (period, (width, copy_l)) in cell_order(&conditions, pi + si, counterbalance).into_iter().enumerate() {
                 // task copy-chain-15: --cell-gap-ms G idles G ms before every cell (outside the timed region), so a long
                 // benchmark hold runs in duty cycles and the card cools between cells
                 if cell_gap_ms > 0 {
@@ -800,12 +878,13 @@ fn run() -> Result<(), String> {
                             copy_k_round = k;
                             copy_rounds += 1; copy_sub += sub; copy_acc += acc;
                             if sub > spec_loop::MAX_WIDTH { copy_long_rounds += 1; copy_long_acc += acc; }
-                        } else if d.dfl.is_some() || !diag {
+                        } else if active_dflash || !diag {
                             // task dflash2-engine: one DFlash 2 round, the shared exact device verifier; or DSpark's default round
-                            let (block, fr, dm, vm) = match d.dfl.as_mut() {
-                                Some(f) => spec_loop::dflash2_draft_verify(&mut session, &mut eng, f, &d.ver, anchor, steps, left, round_stops, seed)?,
-                                None => spec_loop::dspark_draft_verify(&mut session, &mut eng, &d.ctx, d.query.as_mut().unwrap(),
-                                    d.readout.as_mut().unwrap(), &d.ver, anchor, steps, left, round_stops, seed)?,
+                            let (block, fr, dm, vm) = if active_dflash {
+                                spec_loop::dflash2_draft_verify(&mut session, &mut eng, d.dfl.as_mut().unwrap(), &d.ver, anchor, steps, left, round_stops, seed)?
+                            } else {
+                                spec_loop::dspark_draft_verify(&mut session, &mut eng, d.ctx.as_ref().ok_or("missing DSpark context")?, d.query.as_mut().unwrap(),
+                                    d.readout.as_mut().unwrap(), &d.ver, anchor, steps, left, round_stops, seed)?
                             };
                             dms = dm; vms = vm;
                             sub = block.submitted_draft_tokens;
@@ -816,7 +895,7 @@ fn run() -> Result<(), String> {
                             ver = block.verified_draft_tokens; acc = block.accepted_draft_tokens;
                             new = block.emitted;
                         } else {
-                        let view = d.ctx.view()?;
+                        let view = d.ctx.as_ref().ok_or("missing DSpark context")?.view()?;
                         if prof { view.stream().synchronize().map_err(|e| e.to_string())?; prof_ms[0] += t.elapsed().as_secs_f64() * 1e3; }
                         if rounds == 0 && std::env::var_os("INKLING_DQ_CHECK").is_some() {
                             // draft attention kernel check: old per-(row, head) kernel vs the shared-K/V one
@@ -965,6 +1044,7 @@ fn run() -> Result<(), String> {
                         &line[..line.len() - 1], b.max_thinking, b.thinking_limit, b.max_answer, b.thinking, b.answer,
                         b.stop_reason(emitted.last() == Some(&EOS), emitted.len()))
                 } else { line };
+                let line = format!("{},\"drafter\":\"{drafter}\",\"active_drafter\":\"{active_drafter}\",\"period\":{period}}}", &line[..line.len() - 1]);
                 println!("CELL {line}");
                 if let Some(st) = eng.fused_repair_status() { println!("FUSED_CELL cell={} {st}", cell); }
                 if let Some(x) = eng.exact_kv_state() { println!("EXACT_CELL cell={} (cold, events, ms)={x:?}", cell); }
@@ -977,7 +1057,6 @@ fn run() -> Result<(), String> {
                 cells.flush().map_err(|e| e.to_string())?;
                 tsv.flush().map_err(|e| e.to_string())?;
                 cell += 1;
-            }
             }
         }
         session.release(&eng, prompt_snap)?;

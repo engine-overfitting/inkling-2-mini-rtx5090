@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # gpu-run — a lock, a VRAM ledger and a cool-down guard for one shared GPU. Optional for a single user, but it is how
 # every number in this repository was taken, and its cool-down exists because the card fell off the PCIe bus under
-# hours of back-to-back full load (see docs/DEVELOPMENT.md).
+# hours of back-to-back full load (see AGENTS.md).
 #
 #   gpu-run --who NAME --why "TEXT" --mem GIB [--wait SECS] -- CMD [ARGS...]     co-run inside a VRAM budget
 #   gpu-run --who NAME --why "TEXT" --quiet   [--wait SECS] -- CMD [ARGS...]     alone on the card

@@ -6,7 +6,7 @@ Everything below was measured on the one RTX 5090 this engine was built on. tok/
 possible, alternating arms in one exclusive hold of the card, several seeds. Different rows used different texts and
 chain widths, so the "after" of one row is not the "before" of the next. Contexts are nominal: "240k" includes runs at
 262k, "1M" runs between ~950k and ~1.05M. Quality is KL of the next-token distribution relative to the noise floor
-(a one-ulp perturbation of the embeddings = 1.0x).
+(a one-ulp perturbation of the embeddings = 1.0x). Rows up to 2026-12-02 describe the configuration of their time: at ~1M that was NVFP4 far values, which is `--fast-kv` since the default changed on 2026-12-04 (row 38).
 
 ## Where the plain decode speed came from
 
@@ -65,6 +65,7 @@ speculation on.
 | 35 | 2026-12-01 | **Engine start**<br>Quantized projections cached once, weights read by 8 readers, drafter digests cached. | start to ready: 7.05 → 2.35 s (-66.7 %)<br>start to ready: 6.38 → 1.99 s (-68.8 %)<br>_Rows: both drafters loaded / none._ |
 | 36 | 2026-12-01 | **Small kernels prefetch their cold inputs into L2**<br>Latency-bound kernels read their own inputs before waiting on the previous kernel; the local-attention window is prefetched. | decode 4k, plain: 231.8 → 241.1 tok/s (+4.0 %)<br>decode 240k, plain: 152.1 → 155.9 tok/s (+2.5 %)<br>decode 1M, plain: 86.0 → 87.2 tok/s (+1.4 %)<br>decode 4k, DSpark: 368.7 → 369.6 tok/s (+0.2 %)<br>decode 240k, DSpark: 264.6 → 265.3 tok/s (+0.3 %)<br>decode 1M, DSpark: 160.8 → 161.1 tok/s (+0.2 %)<br>decode 4k, DFlash 2: 364.1 → 366.2 tok/s (+0.6 %)<br>decode 240k, DFlash 2: 299.3 → 300.7 tok/s (+0.5 %)<br>decode 1M, DFlash 2: 192.4 → 192.8 tok/s (+0.2 %)<br>_Spec rows: width 3, mean of four kinds._ |
 | 37 | 2026-12-02 | **Copy chains of 15**<br>After a fully accepted copy round that continues the same source, the next round proposes 15 tokens (a 16-row exact verify). | code-edit answers, vs chains of 7: +14.2 % ± 2.0 % (DSpark) and +14.1 % ± 2.2 % (DFlash 2) at ~3k (e.g. 863 → 1,015 tok/s), +21 % at ~240k, +17-18 % at ~966k<br>generic text at 4,096 tokens: +0.3 % / −0.1 %<br>_16 logit rows match two 8-row steps bit for bit._ |
+| 38 | 2026-12-04 | **New default: exact KV with speculation**<br>FP8 keys and values for the whole session (no NVFP4 far values), FP8 output layer shared by target and drafter, DFlash 2 alone at width 3; experts move to host memory when the card fills. | default at width 3, mean of eight text kinds: 488.5 / 340.8 / 170.2 / 141.0 tok/s at ~4k / ~240k / ~966k / ~1.046M<br>quality at ~950k: KV exact; FP8 output layer adds 0.009x the noise floor (was 1.21 – 1.24x with NVFP4 far values, now `--fast-kv`)<br>loading DFlash 2 alone frees 832 MiB and keeps 144 more experts on the GPU at ~950k than loading both drafters<br>_A choice of defaults, measured on a different prompt set from the rows above._ |
 
 Also in the engine without a before / after pair of their own: resident sessions (a request computes only its new
 suffix), experts movable to host memory, the near window reduced from 64k to 4k, the arena compacted after far KV is
@@ -124,6 +125,8 @@ A negative result is recorded so that it is not tried again without new informat
   text, +0.6 % in distribution. The decay with depth is "the right token is not proposed": the features are computed
   without the drafted prefix, and a backbone that sees it needs a pass per depth.
 - Tightening DFlash 2's sampling at confident positions; choosing copy length from match length and source: −2 – 4 %.
+- Switching to the lossless packed K format only for long sessions: the scan is faster at 700k – 950k keys, but
+  converting the session costs 116 – 158 ms per returning turn, more than a chat reply saves.
 
 **Not pursued (judged, not measured)**
 - Approximations inside the target's own attention (reading 4-bit keys only, summarising far values): the verify step
