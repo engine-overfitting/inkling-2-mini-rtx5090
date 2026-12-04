@@ -1,0 +1,354 @@
+#!/usr/bin/env bash
+# gpu-run — a lock, a VRAM ledger and a cool-down guard for one shared GPU. Optional for a single user, but it is how
+# every number in this repository was taken, and its cool-down exists because the card fell off the PCIe bus under
+# hours of back-to-back full load (see docs/DEVELOPMENT.md).
+#
+#   gpu-run --who NAME --why "TEXT" --mem GIB [--wait SECS] -- CMD [ARGS...]     co-run inside a VRAM budget
+#   gpu-run --who NAME --why "TEXT" --quiet   [--wait SECS] -- CMD [ARGS...]     alone on the card
+#   gpu-run --status
+#
+# Two separate resources are managed:
+#   VRAM  --mem GIB   You declare your peak VRAM. You are admitted while the declared total of all running jobs
+#                     fits the budget (card total minus a reserve for the desktop). Jobs that fit run side by
+#                     side: a 20 GiB model job, a 2 GiB kernel test and a 4 GiB microbench can overlap.
+#                     Waiting memory jobs enter a FIFO: a later small job cannot bypass an older large one.
+#   TIME  --quiet     For anything whose *timing* is recorded (throughput, latency, bandwidth), or that needs the
+#                     whole card. Waits until nothing else runs, and nothing else starts until it exits.
+#                     A waiting quiet job stops new --mem jobs from being admitted, so it cannot starve.
+#
+#   Neither flag  = --quiet (the safe default).   --shared = --mem 2 (old name, still accepted).
+#   --wait SECS   : how long to queue (default 0 = fail fast with exit code 75).
+#
+# Declare honestly: nothing enforces --mem, but --status shows declared next to actual usage per process,
+# and a job that exceeds its declaration can OOM somebody else's run.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+# in a git worktree, use the main checkout: there is one GPU and one lock
+_c="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+case "$_c" in */.git) ROOT="${_c%/.git}" ;; esac
+# One GPU, one scheduler: a copy of this script in a worktree goes stale and then disagrees with the others
+# about who is alive. Always run the main checkout's copy.
+_self="$(readlink -f "${BASH_SOURCE[0]}")"; _main="$ROOT/scripts/gpu-run"
+if [ -z "${GPU_RUN_DIR:-}" ] && [ "$_self" != "$_main" ] && [ -x "$_main" ] && ! cmp -s "$_self" "$_main"; then
+  exec "$_main" "$@"
+fi
+GPU_DIR="${GPU_RUN_DIR:-$ROOT/.gpu}"   # override only for testing the script itself
+LOCK="$GPU_DIR/lock"            # flock: exclusive = quiet job, shared = budgeted jobs
+LEDGER="$GPU_DIR/ledger.lock"   # short mutex around admission decisions
+HOLDERS="$GPU_DIR/holders"
+PENDING="$GPU_DIR/pending-quiet"
+PENDING_MEM="$GPU_DIR/pending-mem"
+PENDING_Q="$GPU_DIR/pending-quiet-fifo"   # quiet jobs queued by sequence (2026-11-30): they block only newer --mem jobs
+MEM_SEQUENCE="$GPU_DIR/mem-sequence"
+LOG="$GPU_DIR/usage.log"
+RESERVE_MIB="${GPU_RESERVE_MIB:-1536}"   # desktop (Xorg, browser) + safety margin
+FIT_MARGIN_MIB="${GPU_FIT_MARGIN_MIB:-512}"
+mkdir -p "$HOLDERS" "$PENDING" "$PENDING_MEM" "$PENDING_Q"
+
+# Driver answers are used in arithmetic: accept digits only ("No devices were found" is printed on stdout).
+num_query() { local v; v="$(nvidia-smi --query-gpu="$1" --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ' || true)"
+  [[ "$v" =~ ^[0-9]+$ ]] && echo "$v" || true; }
+total_mib() { num_query memory.total; }
+budget_mib() { local t; t="$(total_mib)"; [ -n "$t" ] || t=32607; echo $(( t - RESERVE_MIB )); }
+# The card can disappear (Xid 79, 2026-11-25). Then every job would fail one by one; refuse to start instead.
+gpu_lost() { nvidia-smi 2>&1 | grep -q -i -E "No devices were found|Unable to determine the device handle|GPU is lost"; }
+# Cool-down between heavy jobs (user, 2026-11-26): the card fell off the bus after hours of back-to-back
+# full-load jobs. A heavy job (quiet, or >= HEAVY_MIB declared) waits, after admission and before its command
+# starts, until COOLDOWN_S seconds have passed since the last heavy job ended, and then while the card is
+# hotter than COOL_TEMP_C, for at most COOLDOWN_MAX_S in total. The pause is outside any timed region.
+HEAVY_MIB="${GPU_HEAVY_MIB:-8192}"
+COOLDOWN_S="${GPU_COOLDOWN_S:-20}"
+COOLDOWN_LONG_S="${GPU_COOLDOWN_LONG_S:-60}"     # after a heavy job that ran 10 minutes or more
+COOL_TEMP_C="${GPU_COOL_TEMP_C:-60}"
+COOLDOWN_MAX_S="${GPU_COOLDOWN_MAX_S:-180}"
+LAST_HEAVY="$GPU_DIR/last-heavy-end"            # "<end epoch> <duration s>"
+
+field() { sed -n "s/.*[[:space:]]$2=\([^[:space:]]*\).*/\1/p" "$1" | head -1; }
+
+MYNS="$(readlink /proc/self/ns/pid 2>/dev/null || echo unknown)"
+# Is the job behind entry file $1 still alive?  Never trust `kill -0` alone: a caller inside a sandbox with its
+# own PID namespace cannot see the holder's pid and would wrongly delete a live entry (this happened).
+# New entries (lk=1) keep an flock on their own entry file for as long as the job or any child lives;
+# file locks are visible across namespaces, so "lock is free" is proof of death.
+entry_alive() {
+  local f="$1" pid ns
+  [ -e "$f" ] || return 1
+  if ! flock -n -x "$f" true 2>/dev/null; then return 0; fi          # locked: alive
+  if [ "$(field "$f" lk)" = 1 ]; then return 1; fi                    # lockable and lock-carrying: dead
+  # Entry without a lock (written by a stale copy of this script): only a caller in the host's initial PID
+  # namespace can see every pid, so only it may declare such an entry dead. Everyone else keeps it.
+  [ "$MYNS" = "pid:[4026531836]" ] || return 0
+  kill -0 "$(basename "$f")" 2>/dev/null
+}
+
+# prints the declared MiB of every live holder, one per line; removes dead entries
+live_holders() {
+  local f pid m
+  for f in "$HOLDERS"/*; do
+    [ -e "$f" ] || continue
+    if entry_alive "$f"; then
+      m="$(field "$f" mem_mib)"; [ -n "$m" ] || m=2048    # entries written by the old script
+      echo "$m"
+    else rm -f "$f"; fi
+  done
+}
+declared_mib() { local s=0 m; while read -r m; do s=$(( s + m )); done < <(live_holders); echo "$s"; }
+# Second, independent source of truth: memory actually free on the card right now. The ledger can be wrong
+# (an entry lost, a job started by a stale copy of this script, a process that bypassed gpu-run); the card
+# cannot. Prints MiB, or nothing if the GPU cannot be queried from here (e.g. inside a sandbox).
+free_mib() { num_query memory.free; }
+apps_used_mib() {
+  nvidia-smi --query-compute-apps=used_memory --format=csv,noheader,nounits 2>/dev/null \
+    | awk '/^[0-9]+$/ { s += $1 } END { print s + 0 }'
+}
+idle_fit_mib() {   # max --mem MiB that could fit an idle card right now (only reliable when no holder is active)
+  local f d; d="$(declared_mib)"
+  [ "$d" -eq 0 ] || return 0
+  f="$(free_mib)"
+  [ -n "$f" ] || return 0
+  echo $(( f - FIT_MARGIN_MIB ))
+}
+fits_on_card() {   # $1 = MiB wanted, $2 = optional cached free_mib
+  local f="${2:-}"
+  [ -n "$f" ] || f="$(free_mib)"
+  [ -n "$f" ] || return 0
+  [ $(( f - FIT_MARGIN_MIB )) -ge "$1" ]
+}
+# One FIFO across quiet and memory jobs (2026-11-30, after back-to-back quiet jobs starved 15 --mem jobs for
+# 85 minutes): a waiting quiet job blocks only --mem jobs registered AFTER it, and a quiet job waits for
+# --mem jobs registered BEFORE it. Entries in the legacy $PENDING directory come from copies of this script
+# started before the change; they keep the old meaning (block every --mem job) until they drain.
+quiet_waiting() {   # is a quiet job that precedes job $1 waiting?
+  local f me="${1:-}"
+  for f in "$PENDING"/*; do
+    [ -e "$f" ] || continue
+    if entry_alive "$f"; then return 0; else rm -f "$f"; fi
+  done
+  for f in "$PENDING_Q"/*; do
+    [ -e "$f" ] || continue
+    if ! entry_alive "$f"; then rm -f "$f"; continue; fi
+    [ -z "$me" ] && return 0
+    [[ "$(basename "$f")" < "$me" ]] && return 0
+  done
+  return 1
+}
+older_mem_waiting() {   # is a --mem job that precedes job $1 waiting (and able to fit an idle card)?
+  local f me="$1" decl fnow m
+  decl="$(declared_mib)"; fnow=""
+  [ "$decl" = 0 ] && fnow="$(free_mib)"
+  for f in "$PENDING_MEM"/*; do
+    [ -e "$f" ] || continue
+    if ! entry_alive "$f"; then rm -f "$f"; continue; fi
+    [[ "$(basename "$f")" < "$me" ]] || continue
+    if [ -n "$fnow" ]; then
+      m="$(field "$f" mem_mib)"
+      if [[ "$m" =~ ^[0-9]+$ ]] && [ $(( fnow - FIT_MARGIN_MIB )) -lt "$m" ]; then continue; fi
+    fi
+    return 0
+  done
+  return 1
+}
+
+# Filenames are zero-padded sequence numbers assigned under LEDGER, not PIDs or
+# wall times. Entry flocks prove liveness across PID namespaces.
+mem_head() {
+  local decl="${1:-}" fnow="${2:-}" f m
+  for f in "$PENDING_MEM"/*; do
+    [ -e "$f" ] || continue
+    if ! entry_alive "$f"; then rm -f "$f"; continue; fi
+    if [ "$decl" = 0 ] && [ -n "$fnow" ]; then
+      m="$(field "$f" mem_mib)"
+      if [[ "$m" =~ ^[0-9]+$ ]] && [ $(( fnow - FIT_MARGIN_MIB )) -lt "$m" ]; then
+        continue
+      fi
+    fi
+    echo "$f"; return 0
+  done
+}
+
+status() {
+  local any=0 f pid declared_now
+  exec 5>"$LEDGER"; flock -x 5
+  for f in "$HOLDERS"/*; do
+    [ -e "$f" ] || continue
+    if entry_alive "$f"; then any=1; echo "HELD   $(cat "$f")"; else rm -f "$f"; fi
+  done
+  [ "$any" = 1 ] || echo "FREE   (no gpu-run holder)"
+  for f in "$PENDING"/*; do
+    [ -e "$f" ] || continue
+    if entry_alive "$f"; then
+      echo "QUEUED $(cat "$f")  (quiet job waiting: no new --mem jobs are admitted)"
+    else rm -f "$f"; fi
+  done
+  for f in "$PENDING_Q"/*; do
+    [ -e "$f" ] || continue
+    if entry_alive "$f"; then
+      echo "QUEUED $(cat "$f")  (quiet job: runs alone, in sequence order with --mem jobs)"
+    else rm -f "$f"; fi
+  done
+  for f in "$PENDING_MEM"/*; do
+    [ -e "$f" ] || continue
+    if entry_alive "$f"; then
+      echo "QUEUED $(cat "$f")  (memory FIFO, in sequence order with quiet jobs)"
+    else rm -f "$f"; fi
+  done
+  declared_now="$(declared_mib)"
+  # Slow driver queries must not hold or inherit the admission ledger lock.
+  flock -u 5; exec 5>&-
+  echo "BUDGET declared $declared_now / $(budget_mib) MiB  (reserve ${RESERVE_MIB} MiB for the desktop)"
+  nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv,noheader 2>/dev/null \
+    | sed 's/^/GPU    actual /' || true
+  nvidia-smi --query-compute-apps=pid,used_memory,process_name --format=csv,noheader 2>/dev/null \
+    | sed 's/^/PROC   /' || true
+}
+
+who="" why="" mem_gib="" quiet=0 wait_s=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --status) status; exit 0 ;;
+    --who) who="$2"; shift 2 ;;
+    --why) why="$2"; shift 2 ;;
+    --mem) mem_gib="$2"; shift 2 ;;
+    --quiet|--exclusive) quiet=1; shift ;;
+    --shared) mem_gib="${mem_gib:-2}"; shift ;;
+    --wait) wait_s="$2"; shift 2 ;;
+    --) shift; break ;;
+    *) echo "gpu-run: unknown option $1" >&2; exit 2 ;;
+  esac
+done
+[ -n "$who" ] && [ -n "$why" ] && [ $# -gt 0 ] || {
+  echo 'usage: gpu-run --who NAME --why "TEXT" (--mem GIB | --quiet) [--wait SECS] -- CMD...' >&2; exit 2; }
+[ -n "$mem_gib" ] || quiet=1
+BUDGET="$(budget_mib)"
+if [ "$quiet" = 1 ]; then
+  mem_mib="$BUDGET"; modename="quiet"
+else
+  mem_mib="$(awk -v g="$mem_gib" 'BEGIN{ if (g+0 <= 0) exit 1; printf "%d", g*1024 }')" \
+    || { echo "gpu-run: --mem needs a positive number of GiB" >&2; exit 2; }
+  modename="mem=${mem_gib}G"
+  [ "$mem_mib" -le "$BUDGET" ] || { echo "gpu-run: --mem ${mem_gib}G exceeds the budget of ${BUDGET} MiB" >&2; exit 2; }
+  IDLE_FIT="$(idle_fit_mib)"
+  if [ -n "$IDLE_FIT" ] && [ "$mem_mib" -gt "$IDLE_FIT" ]; then
+    echo "gpu-run: --mem ${mem_gib}G (${mem_mib} MiB) cannot fit an idle card right now (limit ${IDLE_FIT} MiB after desktop/reserved + ${FIT_MARGIN_MIB} MiB margin); use --quiet for whole-card jobs" >&2
+    exit 2
+  fi
+fi
+
+busy() {
+  echo "gpu-run: cannot start ($modename) after waiting ${wait_s}s. Current state:" >&2
+  status >&2
+  exit 75
+}
+
+if gpu_lost; then
+  echo "gpu-run: the GPU is not visible to the driver (nvidia-smi finds no device). Not starting; tell the user." >&2
+  exit 69
+fi
+start="$(date -Is)"
+deadline=$(( $(date +%s) + ${wait_s%.*} ))
+me=""
+entry="$(printf '%s\twho=%s\tmode=%s\tmem_mib=%s\tpid=%s\tlk=1\tns=%s\twhy=%s\tcmd=%s' "$start" "$who" "$modename" "$mem_mib" "$$" "$MYNS" "$why" "$*")"
+pending_me=""; entry_tmp=""; admitted=0; admitted_at=""; cooldown_s=0
+# Install traps before registration or waiting. A failed admission must not leave
+# its queue entry behind. Preserve a holder whose children still own its flock.
+cleanup() {
+  rc=$?
+  trap - EXIT
+  exec 5>&- 8>&-
+  exec 8>"$LEDGER"; flock -x 8
+  [ -z "$pending_me" ] || rm -f "$pending_me"
+  [ -z "$entry_tmp" ] || rm -f "$entry_tmp"
+  exec 6>&- 7>&-
+  if [ "$admitted" = 1 ] && ! entry_alive "$me"; then rm -f "$me"; fi
+  flock -u 8; exec 8>&-
+  if [ "$admitted" = 1 ]; then
+    printf '%s\t%s\t%s\t%s\trc=%s\tadmit=%s\tcooldown=%ss\t%s\n' "$start" "$(date -Is)" "$who" "$modename" "$rc" "${admitted_at:-$start}" "$cooldown_s" "$why" >> "$LOG"
+    if [ "$mem_mib" -ge "$HEAVY_MIB" ] && [ -n "${run_start:-}" ]; then
+      printf '%s %s\n' "$(date +%s)" "$(( $(date +%s) - run_start ))" > "$LAST_HEAVY.$$" && mv "$LAST_HEAVY.$$" "$LAST_HEAVY"
+    fi
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# Publish only after locking: scanners must never see a live entry before its
+# flock exists. The hidden temporary name is outside the queue/holder globs.
+hold_entry() {
+  entry_tmp="$(mktemp "$(dirname "$1")/.entry.XXXXXX")"
+  printf '%s\n' "$3" > "$entry_tmp"
+  eval "exec $2>>\"\$entry_tmp\""
+  flock -x "$2"
+  mv "$entry_tmp" "$1"; entry_tmp=""
+}
+
+exec 9>"$LOCK"
+# The sequence is global to quiet and memory registrations: $$ alone is not
+# unique across PID namespaces. Never publish over another namespace's holder.
+exec 8>"$LEDGER"; flock -x 8
+mem_sequence=0
+if [ -e "$MEM_SEQUENCE" ]; then read -r mem_sequence < "$MEM_SEQUENCE"; fi
+[[ "$mem_sequence" =~ ^[0-9]+$ ]] || { echo "gpu-run: invalid memory queue sequence" >&2; exit 2; }
+mem_sequence=$(( mem_sequence + 1 ))
+printf '%s\n' "$mem_sequence" > "$MEM_SEQUENCE.new"
+mv "$MEM_SEQUENCE.new" "$MEM_SEQUENCE"
+job_id="$(printf '%020d' "$mem_sequence")-$$"
+me="$HOLDERS/$job_id"
+if [ "$quiet" = 1 ]; then
+  pending_me="$PENDING_Q/$job_id"
+  hold_entry "$pending_me" 6 "$(printf '%s\tseq=%s\twho=%s\tmode=quiet\tpid=%s\tlk=1\tns=%s\twhy=%s' "$start" "$mem_sequence" "$who" "$$" "$MYNS" "$why")"
+else
+  pending_me="$PENDING_MEM/$job_id"
+  hold_entry "$pending_me" 6 "$(printf '%s\tseq=%s\twho=%s\tmode=%s\tmem_mib=%s\tpid=%s\tlk=1\tns=%s\twhy=%s' "$start" "$mem_sequence" "$who" "$modename" "$mem_mib" "$$" "$MYNS" "$why")"
+fi
+flock -u 8; exec 8>&-
+if [ "$quiet" = 1 ]; then
+  # Poll instead of leaving a long-lived flock helper holding inherited pending
+  # descriptors. Cancellation is bounded by the same 2s interval as memory jobs.
+  until ! quiet_waiting "$job_id" && ! older_mem_waiting "$job_id" && flock -x -n 9 6>&-; do
+    [ "$(date +%s)" -lt "$deadline" ] || busy
+    sleep 2 6>&-
+  done
+  hold_entry "$me" 7 "$entry"
+  admitted=1; admitted_at="$(date -Is)"
+  rm -f "$pending_me"; pending_me=""; exec 6>&-
+else
+  while :; do
+    free_now="$(free_mib)"
+    exec 8>"$LEDGER"; flock -x 8
+    decl_now="$(declared_mib)"
+    if ! quiet_waiting "$job_id" && [ "$(mem_head "$decl_now" "$free_now")" = "$pending_me" ] && [ $(( decl_now + mem_mib )) -le "$BUDGET" ] && fits_on_card "$mem_mib" "$free_now" && flock -s -n 9; then
+      hold_entry "$me" 7 "$entry"; admitted=1; admitted_at="$(date -Is)"
+      rm -f "$pending_me"; pending_me=""; exec 6>&-
+    fi
+    flock -u 8; exec 8>&-
+    [ "$admitted" = 1 ] && break
+    [ "$(date +%s)" -lt "$deadline" ] || busy
+    sleep 2 6>&-
+  done
+fi
+
+if [ "$mem_mib" -ge "$HEAVY_MIB" ] && [ "$COOLDOWN_MAX_S" -gt 0 ]; then
+  cd_start="$(date +%s)"; last_end=0; last_dur=0
+  if [ -r "$LAST_HEAVY" ]; then read -r last_end last_dur < "$LAST_HEAVY" || true; fi
+  [[ "$last_end" =~ ^[0-9]+$ ]] || last_end=0; [[ "$last_dur" =~ ^[0-9]+$ ]] || last_dur=0
+  need="$COOLDOWN_S"; [ "$last_dur" -lt 600 ] || need="$COOLDOWN_LONG_S"
+  while :; do
+    now="$(date +%s)"
+    [ $(( now - cd_start )) -lt "$COOLDOWN_MAX_S" ] || break
+    if [ $(( now - last_end )) -ge "$need" ]; then
+      temp="$(num_query temperature.gpu)"
+      # only wait on temperature when this job is alone; a co-running job keeps the card warm
+      { [ -n "$temp" ] && [ "$temp" -gt "$COOL_TEMP_C" ] && [ "$(live_holders | wc -l)" -le 1 ]; } || break
+    fi
+    sleep 2
+  done
+  waited=$(( $(date +%s) - cd_start )); cooldown_s="$waited"
+  [ "$waited" -lt 2 ] || echo "gpu-run: cooled down ${waited}s before starting (last heavy job ended $(( $(date +%s) - last_end ))s ago)" >&2
+fi
+run_start="$(date +%s)"
+
+export GPU_RUN_MEM_MIB="$mem_mib"   # a job can read its own budget (e.g. to cap an allocator)
+# fd 9 is deliberately inherited: the lock lives as long as any child process does.
+"$@"

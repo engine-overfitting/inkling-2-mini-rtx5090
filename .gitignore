@@ -1,0 +1,9 @@
+/target/
+/.venv/
+/.cache/
+/.gpu/
+/.home/
+/weights/
+/data/
+__pycache__/
+*.pyc

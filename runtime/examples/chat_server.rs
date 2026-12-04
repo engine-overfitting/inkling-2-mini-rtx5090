@@ -1,0 +1,556 @@
+//! Interactive single-session server for the desktop chat window (task chat-window).
+//!
+//! One resident Session on the production default engine: Engine::new_with_elastic_far_nvfp4 at the full
+//! 1,048,576-token capacity (FP8 near KV, sealed to the FP8-K/NVFP4-V far format under pressure, near_extents 2,
+//! lean scratch, adaptive t_max, FP8 unembed, all 24 experts resident), fast arithmetic. The session
+//! starts empty and grows turn by turn. The client
+//! tokenizes and renders the chat template; this process only extends the session by token IDs and streams
+//! generated IDs back, so a turn computes just the new suffix. Line protocol on stdin / stdout (one line each):
+//!
+//!   in:  append ID ID ...            forward-extend the session log (the model runs on the next gen or append)
+//!        gen MAX SEED TEMP STOP ...  sample up to MAX tokens; stops at any STOP id
+//!        stop                        (during gen) end the current generation after the next token / round
+//!        base                        remember the current session state as the "new chat" state
+//!        reset                       restore the remembered state (no recompute)
+//!        drafter NAME [WIDTH]        (task chat-accept-tracker) speculative drafter for the next gens: none, or a
+//!                                    loaded one (dspark, dflash2); WIDTH = drafts per round (default per drafter), or
+//!                                    "auto" (task spec-width-control, opt-in: chosen per round, runtime/src/width_ctl.rs)
+//!        copy L                      (task copy-proposer-e2e, needs --copy) copy chains of up to L tokens (0 = off) for
+//!                                    the next speculative gens
+//!        stats                       memory state
+//!        quit
+//!   out: READY ms=..                 once the engine is loaded
+//!        INFO key=value ...          loaded drafters, arena, resident MiB; notices (fallbacks)
+//!        OK <what> len=N ms=..       reply to append / base / reset / drafter
+//!        T ID US LEN                 one generated token; US = microseconds on the engine clock when it was sampled,
+//!                                    LEN = session log length after it
+//!        R d= w= k= v= a= n= ctx= ph= dms= vms= kind=
+//!                                    one speculative round (before its T lines): drafter, width, drafts submitted /
+//!                                    verified / accepted, tokens committed, context at the anchor, anchor phase
+//!                                    (0 template, 1 thinking, 2 answer), draft / verify ms, kind (0 spec, 1 plain
+//!                                    verify step, 2 plain token, 3 copy round: then also c=K, the suffix match length)
+//!        DONE reason=eos|max|stopped|capacity n=.. ttft_ms=.. rest_ms=.. len=N [rounds=.. spec_rounds=.. sub=.. acc=..
+//!             draft_ms=.. verify_ms=.. drafter=.. width=..]   (the bracket only when a drafter ran)
+//!        STATS ...
+//!        ERR message
+//! Drafters live in arena KV units the session does not need yet. When the session needs that room the engine's automatic
+//! expert alias (task spec-full-context-alias) puts the coldest experts in host memory and the drafters stay loaded, so
+//! speculation runs to the capacity; with INKLING_AUTO_ALIAS=0 (or --keep-until N) they are unloaded instead.
+//! Usage: chat_server [--arena MIB (30700)] [--t-max N (2048)] [--drafter none|dspark|dflash2|both (none)]
+//!        [--dspark-window 65536] [--dflash2 PATH (the sha256-checked DFlash 2 weights; required for dflash2 / both)]
+//!        [--claim-mib N]    (arena MiB claimed for the drafters; default: measured peak per drafter set)
+//!        [--keep-until N]   (test: unload the drafters once the session passes N tokens, earlier than their room requires)
+//!        [--copy L (7)] [--copy-k K (8)]   (task copy-proposer-e2e: the copy proposal loaded with the drafters, chains
+//!                           <= L (1..=7), match >= K, only when longer than the width; default on (L = 7) since the
+//!                           long-context no-loss check of results/2026-12-01-copy-proposer-e2e; --copy 0 = not loaded,
+//!                           the engine as before; when loaded DONE also carries copy_l= copy_rounds= copy_sub= copy_acc=)
+//!        [--copy-streak S (0)] (task copy-chain-15: S in L+1..=15 = chains of up to S tokens (a 16-row verify) after a
+//!                           fully accepted copy round on the same source alignment, else <= L; 0 = off, the default)
+//! With --drafter none the process behaves as before this task (same calls, same token stream).
+//! stdin EOF ends the process, so the window's death releases the GPU.
+use inkling_rt::fwd::{self, Arith, Engine, Modes};
+use inkling_rt::kv::Dtype;
+use inkling_rt::session::{Sampling, Session};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Instant;
+
+#[cfg(feature = "dspark")]
+use inkling_rt::spec_loop::{self, Drafter, Drafters};
+
+const MIB: u64 = 1 << 20;
+
+fn ids(parts: &[&str]) -> Result<Vec<u32>, String> {
+    parts.iter().map(|p| p.parse::<u32>().map_err(|_| format!("bad id {p}"))).collect()
+}
+
+/// Free bytes of the arena for KV: room between the expert slots and the KV boundary plus carved, unused KV units.
+fn arena_free_mib(eng: &Engine) -> u64 {
+    let st = eng.rt.elastic.stats();
+    let top = st.highest_used_unit_end.unwrap_or(st.base);
+    (st.boundary.saturating_sub(top) + st.kv_carved.saturating_sub(st.kv_used) * st.kv_unit) / MIB
+}
+
+/// Derived from measurements (task chat-accept-tracker): with the default arena the session's measured fit is 1,047,978
+/// tokens (D-2026-11-27-1m-far-kv-fp8k) and the arena has 12,647 MiB free for KV after the system prompt (INFO
+/// arena_free_mib), i.e. 12,654 B per token of context on average (sealed far rows at 12,800 B, the two FP8 near
+/// extents, the pack reserve). Rounded up, and the unload point keeps UNLOAD_MARGIN tokens of slack on top.
+#[cfg(feature = "dspark")]
+const FIT_BYTES_PER_TOKEN: u64 = 12_700;
+#[cfg(feature = "dspark")]
+const UNLOAD_MARGIN: u64 = 16_384;
+
+/// Speculative drafters of the chat (task chat-accept-tracker). They live inside the arena, in KV units claimed from
+/// its free middle (a `DevicePool` over the claim), so they use room the session does not need yet. When the session
+/// grows to where the KV needs that room, the drafters are unloaded and the claim goes back to the KV: the maximum
+/// context is the same as without drafters. They are loaded again after a New chat (reset).
+#[cfg(feature = "dspark")]
+struct Spec {
+    d: Option<Drafters>,
+    claim: Option<inkling_rt::arena::KvUnits>,
+    want: Vec<&'static str>,
+    lc: LoadCfg,
+    active: Option<Drafter>,
+    width: usize,
+    /// task spec-width-control: `drafter NAME auto` picks the width per round (runtime/src/width_ctl.rs); None = fixed
+    auto: Option<inkling_rt::width_ctl::WidthCtl>,
+    /// task copy-proposer-e2e: copy chain length in use (0 = off; <= lc.copy.l)
+    copy_l: usize,
+    /// session length above which the drafters are unloaded (0 while none are loaded)
+    keep_until: usize,
+}
+#[cfg(not(feature = "dspark"))]
+struct Spec;
+
+#[cfg(feature = "dspark")]
+struct LoadCfg { snapshot: PathBuf, window: usize, t_max: usize, dflash2: Option<PathBuf>, keep_until: Option<usize>, claim_mib: Option<u64>,
+    /// task copy-proposer-e2e: the copy rule to load with the drafters (l = 0: none)
+    copy: inkling_rt::copy_prop::CopyRule,
+    /// task copy-chain-15: the streak rule's maximum chain (0 = off)
+    copy_streak: usize }
+
+#[cfg(feature = "dspark")]
+impl Spec {
+    fn any(&self) -> bool { self.d.as_ref().is_some_and(Drafters::any) }
+
+    /// Claim arena KV units, load the wanted drafters into them. Returns an INFO line.
+    fn load(&mut self, eng: &mut Engine, len: usize) -> String {
+        use inkling_rt::cuda::DevicePool;
+        if self.want.is_empty() { return "INFO drafters=none active=none width=0".into(); }
+        let free0 = arena_free_mib(eng);
+        // claim sizes: the measured pool peak of each set (INFO pool_peak_mib, 2026-11-30: DSpark with the 65,536 ring 975,
+        // DFlash 2 692, both 1,528; the 16,384 ring is derived ~315 MiB smaller), rounded up to whole KV units
+        let mib: u64 = if let Some(c) = self.lc.claim_mib { c } else {
+            match (self.want.contains(&"dspark"), self.want.contains(&"dflash2")) {
+                (true, true) => if self.lc.window > 16384 { 1536 } else { 1232 },
+                (true, false) => if self.lc.window > 16384 { 1000 } else { 700 },
+                _ => 704,
+            }
+        };
+        // task copy-proposer-e2e: + the copy proposal's one-hot rows (L x VOCAB f32) when it is loaded
+        let rows = self.lc.copy.l.max(self.lc.copy_streak);
+        let mib = mib + if self.lc.copy.l > 0 && self.lc.claim_mib.is_none() { ((rows * fwd::VOCAB * 4) as u64).div_ceil(MIB) + 1 } else { 0 };
+        let unit = eng.rt.elastic.kv_unit();
+        let units = (mib * MIB).div_ceil(unit);
+        let claim = match eng.rt.elastic.alloc_kv(units, 1, &mut inkling_rt::arena::NoEviction) {
+            Ok((k, _)) => k,
+            Err(e) => return format!("INFO drafters=none active=none width=0 notice=no_arena_room_for_the_drafters_({})", e.replace(' ', "_")),
+        };
+        let base = eng.rt.arena.ptr + claim.offset;
+        if let Err(e) = DevicePool::install(base, claim.bytes as usize) { return format!("INFO drafters=none notice={}", e.replace(' ', "_")); }
+        let mut notice = String::new();
+        let t_max = self.lc.t_max;
+        let feat = eng.set_dspark_feature_capacity(t_max);
+        let mut dspark = None;
+        if self.want.contains(&"dspark") {
+            let r = match (std::env::var_os("DSPARK_READOUT_FOLDED"), std::env::var("DSPARK_READOUT_FOLD_SHA256")) {
+                (Some(f), Ok(h)) => feat.clone().and_then(|_| spec_loop::DSparkDraft::load(eng, &self.lc.snapshot, std::path::Path::new(&f), &h, self.lc.window, t_max)),
+                _ => Err("DSPARK_READOUT_FOLDED / DSPARK_READOUT_FOLD_SHA256 not set".into()),
+            };
+            match r { Ok(x) => dspark = Some(x), Err(e) => notice = format!("dspark not loaded ({e})") }
+        }
+        let mut dflash2 = None;
+        if self.want.contains(&"dflash2") {
+            // third-party weights already on disk, sha256-checked at load; never downloaded by this program
+            let r = match &self.lc.dflash2 {
+                Some(p) => feat.clone().and_then(|_| inkling_rt::dflash2::DFlash2::load(eng, p, t_max)),
+                None => Err("--dflash2 PATH not given".into()),
+            };
+            match r { Ok(x) => dflash2 = Some(x), Err(e) => notice += &format!("{}dflash2 not loaded ({e})", if notice.is_empty() { "" } else { "; " }) }
+        }
+        let mut d = Drafters::new(dspark, dflash2);
+        // the copy proposal's one-hot rows are carved from the same claim (rule.l x 800 KB)
+        if let Ok(x) = d.as_mut() {
+            if self.lc.copy.l > 0 && x.any() {
+                match spec_loop::Copier::with_streak(self.lc.copy, len + 65536, self.lc.copy_streak) {
+                    Ok(c) => x.copy = Some(c),
+                    Err(e) => notice += &format!("{}copy not loaded ({e})", if notice.is_empty() { "" } else { "; " }),
+                }
+            }
+        }
+        let (used, peak) = DevicePool::uninstall();
+        let _ = eng.rt.ctx.synchronize();
+        let d = match d { Ok(d) if d.any() => d, Ok(_) | Err(_) => {
+            let _ = eng.set_dspark_feature_capacity(0);
+            drop(claim);
+            return format!("INFO drafters=none active=none width=0 notice={}", if notice.is_empty() { "no_drafter_loaded".into() } else { notice.replace(' ', "_") });
+        } };
+        let loaded: Vec<&str> = [Drafter::DSpark, Drafter::DFlash2].iter().filter(|x| d.has(**x)).map(|x| x.name()).collect();
+        // the shipped DSpark is the default whenever it is loaded
+        if !self.active.is_some_and(|a| d.has(a)) {
+            self.active = [Drafter::DSpark, Drafter::DFlash2].into_iter().find(|x| d.has(*x));
+            self.width = self.active.map_or(0, Drafter::default_width);
+        }
+        let claim_mib = claim.bytes / MIB;
+        let fit = len as u64 + free0 * MIB / FIT_BYTES_PER_TOKEN;
+        let with = len as u64 + free0.saturating_sub(claim_mib) * MIB / FIT_BYTES_PER_TOKEN;
+        self.keep_until = (with.saturating_sub(UNLOAD_MARGIN) as usize).min(self.lc.keep_until.unwrap_or(usize::MAX));
+        // task spec-full-context-alias: with the engine's automatic expert alias armed the drafters stay loaded; when the
+        // KV needs their room the engine aliases the coldest experts instead (--keep-until still forces an unload)
+        if eng.auto_alias_on() && self.lc.keep_until.is_none() { self.keep_until = usize::MAX; }
+        let mut info = format!("INFO drafters={} active={} width={} claim_mib={claim_mib} pool_used_mib={} pool_peak_mib={} dspark_mib={} dflash2_mib={} \
+            arena_free_mib={free0} fit_tokens={fit} keep_until={}", loaded.join(","), self.active.map_or("none", Drafter::name), self.width,
+            used as u64 / MIB, peak as u64 / MIB, d.device_bytes(Drafter::DSpark) as u64 / MIB, d.device_bytes(Drafter::DFlash2) as u64 / MIB,
+            if self.keep_until == usize::MAX { "never".to_string() } else { self.keep_until.to_string() });
+        if !notice.is_empty() { info += &format!(" notice={}", notice.replace(' ', "_")); }
+        self.d = Some(d);
+        self.claim = Some(claim);
+        info
+    }
+
+    /// Give the drafters' room back to the KV (all pooled buffers dropped before the claim is released).
+    fn unload(&mut self, eng: &mut Engine) -> Result<(), String> {
+        eng.rt.ctx.synchronize().map_err(|e| e.to_string())?;
+        self.d = None;
+        self.active = None;
+        self.width = 0;
+        eng.set_dspark_feature_capacity(0)?;
+        self.claim = None;
+        self.keep_until = 0;
+        Ok(())
+    }
+
+    /// Before the session grows by `incoming` tokens: unload when it would pass the drafters' share of the arena.
+    fn make_room(&mut self, eng: &mut Engine, len: usize, incoming: usize) -> Result<Option<String>, String> {
+        if self.d.is_none() || len + incoming <= self.keep_until { return Ok(None); }
+        self.unload(eng)?;
+        Ok(Some(format!("INFO drafters=none active=none width=0 arena_free_mib={} \
+            notice=drafters_unloaded_at_{len}_tokens:_the_session_needs_their_room_(full_context_kept;_back_after_New_chat)", arena_free_mib(eng))))
+    }
+}
+#[cfg(not(feature = "dspark"))]
+impl Spec {
+    fn any(&self) -> bool { false }
+}
+
+fn run() -> Result<(), String> {
+    let mut m = BTreeMap::new();
+    let mut a = std::env::args().skip(1);
+    while let Some(k) = a.next() {
+        m.insert(k.trim_start_matches("--").to_string(), a.next().ok_or("missing value")?);
+    }
+    let num = |k: &str, d: u64| -> Result<u64, String> { m.get(k).map_or(Ok(d), |x| x.parse().map_err(|_| format!("bad --{k}"))) };
+    let drafter_arg = m.get("drafter").cloned().unwrap_or_else(|| "none".into());
+    let want: Vec<&str> = match drafter_arg.as_str() {
+        "none" => vec![], "dspark" => vec!["dspark"], "dflash2" => vec!["dflash2"], "both" => vec!["dspark", "dflash2"],
+        o => return Err(format!("--drafter {o}: none, dspark, dflash2 or both")),
+    };
+    #[cfg(not(feature = "dspark"))]
+    if !want.is_empty() { return Err("this build has no drafters (cargo --features dspark)".into()); }
+    let dspark_window = num("dspark-window", 65536)? as usize;
+    let _ = dspark_window;
+    let snapshot = PathBuf::from(std::env::var_os("INKLING_SNAPSHOT").ok_or("source main env.sh")?);
+    let modes = Modes { projections: Arith::Fast, experts: Arith::Fast, unembedding: Arith::Fast,
+        global_attention: Arith::Fast, local_attention: Arith::Fast, small_ops: Arith::Fast };
+    let t0 = Instant::now();
+    let mut arena = num("arena", 30700)?;
+    let t_max = num("t-max", 2048)? as u32;
+    let mut eng = loop {
+        let cfg = fwd::full_config(snapshot.clone(), Dtype::Fp8, fwd::MODEL_CONTEXT_TOKENS, t_max,
+            (0..24).collect(), arena);
+        match Engine::new_with_elastic_far_nvfp4(cfg) {
+            Ok(e) => break e,
+            // The desktop's VRAM use moves (a browser window is enough): shrink the arena to what the device has
+            // (the engine needs arena + 256 MiB free) once, instead of failing to start.
+            Err(e) if e.contains("free on the device") => {
+                let free: u64 = e.rsplit(": ").next().and_then(|t| t.split_whitespace().next()).and_then(|n| n.parse().ok()).ok_or(e.clone())?;
+                let fit = free.saturating_sub(256 + 8);
+                if fit >= arena || fit < 20000 { return Err(e); }
+                eprintln!("chat_server: arena {arena} MiB does not fit ({free} MiB free); using {fit} MiB");
+                arena = fit;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    eng.modes = modes;
+    let mut s = Session::new(&mut eng)?;
+    let clock = Instant::now();
+    let out = std::io::stdout();
+    let say = |l: String| { let mut o = out.lock(); let _ = writeln!(o, "{l}"); let _ = o.flush(); };
+    let free_mib = |eng: &Engine| eng.rt.ctx.mem_info().map(|(f, _)| f as u64 / MIB).unwrap_or(0);
+
+    // ---- drafters (task chat-accept-tracker): inside the arena's free KV room, unloaded when the session needs it
+    #[allow(unused_mut)]
+    let mut info = format!("INFO arena_mib={arena} device_free_mib={}", free_mib(&eng));
+    #[cfg(feature = "dspark")]
+    let mut spec = {
+        let mut sp = Spec { d: None, claim: None, want: want.clone(), active: None, width: 0, auto: None, keep_until: 0, copy_l: 0,
+            lc: LoadCfg { snapshot: snapshot.clone(), window: dspark_window, t_max: t_max as usize, dflash2: m.get("dflash2").map(PathBuf::from),
+                keep_until: m.get("keep-until").and_then(|v| v.parse().ok()), claim_mib: m.get("claim-mib").and_then(|v| v.parse().ok()),
+                copy: inkling_rt::copy_prop::CopyRule { k: num("copy-k", 8)? as usize, l: num("copy", 7)? as usize },
+                copy_streak: num("copy-streak", 0)? as usize } };
+        if sp.lc.copy_streak != 0 && (sp.lc.copy_streak <= sp.lc.copy.l || sp.lc.copy_streak > spec_loop::MAX_COPY) {
+            return Err(format!("--copy-streak {}: {}..={} or 0", sp.lc.copy_streak, sp.lc.copy.l + 1, spec_loop::MAX_COPY));
+        }
+        if sp.lc.copy.l > spec_loop::MAX_WIDTH { return Err(format!("--copy {}: 1..=7", sp.lc.copy.l)); }
+        sp.copy_l = sp.lc.copy.l;
+        let l = sp.load(&mut eng, s.tokens.len());
+        info = format!("{info} {} device_free_after_mib={}", l.trim_start_matches("INFO "), free_mib(&eng));
+        sp
+    };
+    #[cfg(not(feature = "dspark"))]
+    let spec = { info += " drafters=none active=none width=0"; Spec };
+    let _ = &spec;
+    say(format!("READY ms={:.0}", t0.elapsed().as_secs_f64() * 1e3));
+    say(info);
+
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for l in std::io::stdin().lock().lines() {
+            match l { Ok(l) => { if tx.send(l).is_err() { break; } } Err(_) => break }
+        }
+    });
+    let mut pending: VecDeque<String> = VecDeque::new();
+    let mut base: Option<usize> = None;
+    let mut alias_seen = false;
+    loop {
+        let line = match pending.pop_front() { Some(l) => l, None => match rx.recv() { Ok(l) => l, Err(_) => return Ok(()) } };
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let Some((&cmd, rest)) = parts.split_first() else { continue };
+        let t = Instant::now();
+        let res: Result<(), String> = (|| match cmd {
+            "quit" => std::process::exit(0),
+            "stop" => Ok(()),
+            "append" => {
+                eng.use_graph = false; // prefill chunks run eagerly, as in the benchmarks
+                let toks = ids(rest)?;
+                #[cfg(feature = "dspark")]
+                if let Some(l) = spec.make_room(&mut eng, s.tokens.len(), toks.len())? { say(l); }
+                let computed = if !spec.any() {
+                    s.append(&mut eng, &toks)?.newly_computed_tokens
+                } else {
+                    #[cfg(feature = "dspark")]
+                    { append_tapped(&mut s, &mut eng, spec.d.as_mut().unwrap(), &toks)? }
+                    #[cfg(not(feature = "dspark"))]
+                    { 0 }
+                };
+                eng.rt.ctx.synchronize().map_err(|e| e.to_string())?;
+                say(format!("OK append len={} ms={:.1} computed={}", s.tokens.len(), t.elapsed().as_secs_f64() * 1e3, computed));
+                Ok(())
+            }
+            "base" => {
+                if let Some(old) = base.take() { s.release(&eng, old)?; }
+                let (h, _) = s.snapshot(&mut eng)?;
+                base = Some(h);
+                say(format!("OK base len={} ms={:.1}", s.tokens.len(), t.elapsed().as_secs_f64() * 1e3));
+                Ok(())
+            }
+            "reset" => {
+                let h = base.ok_or("no base state")?;
+                s.restore(&mut eng, h)?;
+                // task spec-full-context-alias: the aliased experts come back for the new chat
+                if eng.auto_alias_release()? {
+                    alias_seen = false;
+                    say(format!("INFO arena_free_mib={} notice=experts_back_on_the_GPU_for_the_new_chat", arena_free_mib(&eng)));
+                }
+                // the draft history restarts at the restored frontier (the system prompt's few rows are not replayed)
+                // (drafters unloaded for a long session come back here)
+                #[cfg(feature = "dspark")]
+                {
+                    if let Some(d) = spec.d.as_mut() { d.reset_empty(eng.kv.n)?; }
+                    else if !spec.want.is_empty() { let l = spec.load(&mut eng, s.tokens.len()); say(l); }
+                }
+                say(format!("OK reset len={} ms={:.1}", s.tokens.len(), t.elapsed().as_secs_f64() * 1e3));
+                Ok(())
+            }
+            "drafter" => {
+                let name = rest.first().copied().ok_or("drafter NAME [WIDTH]")?;
+                #[cfg(feature = "dspark")]
+                {
+                    let d = if name == "none" { None } else {
+                        let d = Drafter::parse(name).ok_or(format!("unknown drafter {name}"))?;
+                        if !spec.d.as_ref().is_some_and(|x| x.has(d)) { return Err(format!("drafter {name} is not loaded (start with --drafter {name})")); }
+                        Some(d)
+                    };
+                    // WIDTH "auto" (task spec-width-control, opt-in): chosen per round from this session's acceptance by
+                    // depth and the round cost at the current context; the history carries across turns until the next
+                    // `drafter` command. The width shown is the default one until the first round.
+                    let auto = rest.get(1) == Some(&"auto") && d.is_some();
+                    let w = match rest.get(1) { Some(_) if auto => d.map_or(0, Drafter::default_width),
+                        Some(w) => w.parse::<usize>().map_err(|_| "bad WIDTH")?, None => d.map_or(0, Drafter::default_width) };
+                    if d.is_some() && !(1..=spec_loop::MAX_WIDTH).contains(&w) { return Err(format!("width {w} outside 1..=7")); }
+                    spec.active = d;
+                    spec.width = w;
+                    spec.auto = if auto { Some(if d == Some(Drafter::DFlash2) { inkling_rt::width_ctl::WidthCtl::for_dflash2() }
+                        else { inkling_rt::width_ctl::WidthCtl::for_dspark() }) } else { None };
+                    say(format!("OK drafter name={name} width={} len={}", if auto { "auto".to_string() } else { w.to_string() }, s.tokens.len()));
+                    Ok(())
+                }
+                #[cfg(not(feature = "dspark"))]
+                { if name == "none" { say(format!("OK drafter name=none width=0 len={}", s.tokens.len())); Ok(()) } else { Err("this build has no drafters".into()) } }
+            }
+            "copy" => {
+                // task copy-proposer-e2e: chains of up to L copied tokens in the next speculative gens (0 = off)
+                let l: usize = rest.first().ok_or("copy L")?.parse().map_err(|_| "bad L")?;
+                #[cfg(feature = "dspark")]
+                {
+                    if l > spec.lc.copy.l { return Err(format!("copy {l}: this process loaded the copy proposal with L = {} (--copy)", spec.lc.copy.l)); }
+                    spec.copy_l = l;
+                    say(format!("OK copy l={l} k={} len={}", spec.lc.copy.k, s.tokens.len()));
+                    Ok(())
+                }
+                #[cfg(not(feature = "dspark"))]
+                { let _ = l; Err("this build has no drafters".into()) }
+            }
+            "stats" => {
+                #[cfg(feature = "dspark")]
+                let dr = format!(" drafters_loaded={} claim_mib={} keep_until={} alias={}", spec.any(), spec.claim.as_ref().map_or(0, |c| c.bytes / MIB),
+                    if spec.keep_until == usize::MAX { "never".to_string() } else { spec.keep_until.to_string() },
+                    eng.auto_alias_state().map_or("none".to_string(), |a| format!("{}@{}", a.aliased, a.engaged_at)));
+                #[cfg(not(feature = "dspark"))]
+                let dr = String::new();
+                let dr = format!("{dr} alias_host_mib={}", eng.auto_alias_host_bytes() / MIB);
+                say(format!("STATS len={} kv_n={} arena_free_mib={} device_free_mib={}{dr}", s.tokens.len(), eng.kv.n, arena_free_mib(&eng), free_mib(&eng)));
+                Ok(())
+            }
+            "gen" => {
+                if rest.len() < 3 { return Err("gen MAX SEED TEMP [STOP...]".into()); }
+                let max: usize = rest[0].parse().map_err(|_| "bad MAX")?;
+                let seed: u64 = rest[1].parse().map_err(|_| "bad SEED")?;
+                let temp: f32 = rest[2].parse().map_err(|_| "bad TEMP")?;
+                let stop = ids(&rest[3..])?;
+                let sampling = Sampling::Temperature { t: temp, seed };
+                eng.use_graph = true; // CUDA-graph decode, the path fused_generate / bench-fwd measure
+                let room = (eng.cfg.capacity as usize).saturating_sub(s.tokens.len() + 1);
+                let max = max.min(room);
+                let (mut n, mut ttft, mut reason) = (0usize, 0.0f64, if max == 0 { "capacity" } else { "max" });
+                let mut rest_start = Instant::now();
+                #[cfg(feature = "dspark")]
+                {
+                    // speculative path: the exact verifier samples at T = 1 only
+                    if spec.active.is_some() {
+                        if let Some(l) = spec.make_room(&mut eng, s.tokens.len(), max)? { say(l); }
+                    }
+                    if let (Some(dr), true) = (spec.active, spec.any()) {
+                        if temp != 1.0 { say(format!("INFO notice=temperature_{temp}_is_not_1:_plain_decoding_for_this_reply")); }
+                        else {
+                            let mut tot = SpecTotals::default();
+                            let mut ph = 0u8;
+                            'r: while n < max {
+                                if n == 0 {
+                                    // the first token as in plain decoding: sampled from the append's last row
+                                    let (o, _) = s.generate(&mut eng, 1, sampling, &stop)?;
+                                    let us = clock.elapsed().as_micros();
+                                    n += o.len();
+                                    ttft = t.elapsed().as_secs_f64() * 1e3; rest_start = Instant::now();
+                                    for &tok in &o {
+                                        say(format!("T {} {} {}", tok, us, s.tokens.len()));
+                                        if stop.contains(&tok) { reason = "eos"; break 'r; }
+                                    }
+                                    ph = spec_loop::phase_after(ph, &o, true);
+                                    continue;
+                                }
+                                let ctx = s.tokens.len();
+                                if let Some(c) = spec.d.as_mut().unwrap().copy.as_mut() { c.rule.l = spec.copy_l; }
+                                if let Some(c) = &spec.auto { spec.width = c.choose(eng.kv.n as u64); }
+                                let rt0 = Instant::now();
+                                let r = spec_loop::round(&mut s, &mut eng, spec.d.as_mut().unwrap(), dr, spec.width, max - n, &stop, seed)?;
+                                if let Some(c) = spec.auto.as_mut() {
+                                    if r.kind == 0 && r.submitted > 0 { c.observe(r.submitted, r.accepted, Some(rt0.elapsed().as_secs_f64() * 1e3)); }
+                                }
+                                let us = clock.elapsed().as_micros();
+                                tot.add(&r);
+                                say(format!("R d={} w={} k={} v={} a={} n={} ctx={ctx} ph={ph} dms={:.3} vms={:.3} kind={}{}",
+                                    dr.name(), spec.width, r.submitted, r.verified, r.accepted, r.emitted.len(), r.draft_ms, r.verify_ms, r.kind,
+                                    if r.kind == 3 { format!(" c={}", r.copy_k) } else { String::new() }));
+                                let len0 = s.tokens.len() - r.emitted.len();
+                                for (j, &tok) in r.emitted.iter().enumerate() {
+                                    n += 1;
+                                    say(format!("T {} {} {}", tok, us, len0 + j + 1));
+                                    if stop.contains(&tok) { reason = "eos"; break 'r; }
+                                }
+                                ph = spec_loop::phase_after(ph, &r.emitted, true);
+                                while let Ok(l) = rx.try_recv() {
+                                    if l.trim() == "stop" { reason = "stopped"; break 'r; }
+                                    pending.push_back(l);
+                                }
+                            }
+                            let rest_ms = if n > 1 { rest_start.elapsed().as_secs_f64() * 1e3 } else { 0.0 };
+                            let copy = if spec.lc.copy.l > 0 { format!(" copy_l={} copy_rounds={} copy_sub={} copy_acc={}", spec.copy_l, tot.copy_rounds, tot.copy_sub, tot.copy_acc) } else { String::new() };
+                            say(format!("DONE reason={reason} n={n} ttft_ms={ttft:.1} rest_ms={rest_ms:.1} len={} rounds={} spec_rounds={} sub={} acc={} draft_ms={:.2} verify_ms={:.2} drafter={} width={}{copy}",
+                                s.tokens.len(), tot.rounds, tot.spec_rounds, tot.sub, tot.acc, tot.draft_ms, tot.verify_ms, dr.name(), spec.width));
+                            return Ok(());
+                        }
+                    }
+                }
+                // First token alone (time to first token), then small batches: one stream event burst per batch,
+                // so per-call host overhead and stdout writes stay off the per-token path.
+                let batch: usize = std::env::var("CHAT_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+                'g: while n < max {
+                    let k = if n == 0 { 1 } else { batch.min(max - n) };
+                    let (o, _) = s.generate(&mut eng, k, sampling, &stop)?;
+                    let us = clock.elapsed().as_micros();
+                    let len0 = s.tokens.len() - o.len();
+                    for (j, &tok) in o.iter().enumerate() {
+                        n += 1;
+                        if n == 1 { ttft = t.elapsed().as_secs_f64() * 1e3; rest_start = Instant::now(); }
+                        say(format!("T {} {} {}", tok, us, len0 + j + 1));
+                        if stop.contains(&tok) { reason = "eos"; break 'g; }
+                    }
+                    while let Ok(l) = rx.try_recv() {
+                        if l.trim() == "stop" { reason = "stopped"; break 'g; }
+                        pending.push_back(l);
+                    }
+                }
+                let rest_ms = if n > 1 { rest_start.elapsed().as_secs_f64() * 1e3 } else { 0.0 };
+                say(format!("DONE reason={reason} n={n} ttft_ms={ttft:.1} rest_ms={rest_ms:.1} len={}", s.tokens.len()));
+                Ok(())
+            }
+            _ => Err(format!("unknown command {cmd}")),
+        })();
+        if let Err(e) = res { say(format!("ERR {}", e.replace('\n', " "))); }
+        // task spec-full-context-alias: the one-time engagement of the automatic expert alias, shown like the unload notice
+        if !alias_seen {
+            if let Some(a) = eng.auto_alias_state() {
+                alias_seen = true;
+                say(format!("INFO arena_free_mib={} notice=context_past_the_room_beside_all_experts_at_{}_tokens:_{}_cold_experts_now_read_from_host_memory_(one-time_stall_{:.1}_s;_drafters_kept;_back_after_New_chat)",
+                    arena_free_mib(&eng), a.engaged_at, a.aliased, a.engage_ms / 1e3));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "dspark")]
+#[derive(Default)]
+struct SpecTotals { rounds: usize, spec_rounds: usize, sub: usize, acc: usize, draft_ms: f64, verify_ms: f64,
+    /// task copy-proposer-e2e: copy rounds (kind 3) counted apart; spec_rounds / sub / acc stay drafter rounds only
+    copy_rounds: usize, copy_sub: usize, copy_acc: usize }
+#[cfg(feature = "dspark")]
+impl SpecTotals {
+    fn add(&mut self, r: &spec_loop::Round) {
+        self.rounds += 1;
+        if r.kind == 3 { self.copy_rounds += 1; self.copy_sub += r.submitted; self.copy_acc += r.accepted; }
+        else { if r.kind == 0 { self.spec_rounds += 1; } self.sub += r.submitted; self.acc += r.accepted; }
+        self.draft_ms += r.draft_ms; self.verify_ms += r.verify_ms;
+    }
+}
+
+/// Append with the drafters loaded: rows that cannot reach any draft ring go through the ordinary append, the last
+/// `history_rows` through feature appends (one native chunk each), their taps fed to every drafter. Returns the
+/// number of computed rows.
+#[cfg(feature = "dspark")]
+fn append_tapped(s: &mut Session, eng: &mut Engine, d: &mut Drafters, toks: &[u32]) -> Result<u64, String> {
+    let keep = d.history_rows();
+    let pend = s.tokens.len() - eng.kv.n as usize;
+    let mut computed = 0u64;
+    let mut i = 0usize;
+    if pend + toks.len() > keep {
+        i = (pend + toks.len() - keep).min(toks.len());
+        computed += s.append(eng, &toks[..i])?.newly_computed_tokens;
+    }
+    while i < toks.len() {
+        let pend = s.tokens.len() - eng.kv.n as usize;
+        let c = eng.current_t_max().saturating_sub(pend).max(1).min(toks.len() - i);
+        let (r, view) = s.append_with_features(eng, &toks[i..i + c])?;
+        computed += r.newly_computed_tokens;
+        if let Some(v) = view { d.feed(&v, v.rows())?; }
+        i += c;
+    }
+    Ok(computed)
+}
+
+fn main() {
+    if let Err(e) = run() { eprintln!("chat_server: {e}"); std::process::exit(1); }
+}

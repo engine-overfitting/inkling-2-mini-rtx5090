@@ -1,0 +1,39 @@
+[package]
+name = "inkling-rt"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+publish = false
+description = "Inkling 2 Mini serving process (slice 1: process shape - arena, loading, kernels, graphs)"
+
+# No third-party crates on purpose: the CUDA driver API is bound by hand (src/cuda.rs), the
+# safetensors header is parsed by a 150-line JSON reader, and I/O uses std + O_DIRECT. The lock
+# file therefore pins nothing but this crate, and the build needs no network.
+[features]
+# task multirow-scan-kernel: on by default for 1..16-row steps (INKLING_SCANM=0 restores scanC)
+default = ["multirow-scan"]
+# Experiment only (task far-repair-native-1m): exact FP8 repair of NVFP4-selected far keys.
+far-repair = []
+# Experiment only (task prefill-far-4bit): far keys read in 4-bit form with fp4/fp8 MMA in prefill.
+prefill-far4 = []
+# Experiment only (task offload-precise-kv-1m): drop non-resident pass-3 rank 7-8 experts.
+offload-drop = ["far-repair"]
+# task multirow-scan-kernel: the scanm global decode / verify scan for 1..16 rows (INKLING_SCANM overrides)
+multirow-scan = []
+# task dspark-device-loop: the learned DSpark draft head and device-side sampled speculative decoding
+dspark = []
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+debug = 1
+codegen-units = 1
+
+[[example]]
+name = "dspark_loop"
+required-features = ["dspark"]
+
+[[example]]
+name = "dflash2_check"
+required-features = ["dspark"]
