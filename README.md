@@ -104,3 +104,7 @@ Working for daily use on the one machine it was built on. Not yet done: vision a
 T = 1 under speculation (the engine falls back to plain decoding), saving sessions to disk from the chat. The code
 assumes this exact checkpoint and `sm_120a`; it will not run on another card or model without work, which is the
 point. Other model and hardware pairs will get their own repositories under the same organization.
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE). `chat/inkling_encoding.py` is from the vLLM project (Apache-2.0).
