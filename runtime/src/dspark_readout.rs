@@ -2,6 +2,7 @@
 //! The target LM head is shared. Only a single 512-byte previous-token embedding
 //! is read from the draft checkpoint per sampled step. The exact logits used for
 //! the draw are returned to the stochastic target verifier.
+//! Reimplements the Markov-head readout of vLLM's Inkling2DSparkModel (see the provenance note in dspark_context.rs).
 use crate::cuda::{self, Context, DeviceBuffer, Dim, Function, Module, Stream};
 use crate::fwd::{D, MODEL_CONTEXT_TOKENS, VOCAB};
 use crate::{launch, launch_pdl};

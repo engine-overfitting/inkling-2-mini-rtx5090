@@ -1,5 +1,6 @@
 //! Opt-in three-layer learned Inkling2 draft. A query reads committed bounded context
 //! and an anchor. Its temporary, bidirectional block K/V never enters a committed ring.
+//! Reimplements the query block of vLLM's Inkling2DSparkModel (see the provenance note in dspark_context.rs).
 use crate::cuda::{self, Context, DeviceBuffer, Dim, Event, Function, Module, Stream};
 use crate::dspark_context::ContextView;
 use crate::fwd::{Engine, D, VOCAB};

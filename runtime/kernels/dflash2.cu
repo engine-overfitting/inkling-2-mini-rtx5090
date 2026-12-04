@@ -2,6 +2,8 @@
 // recipe in results/2026-11-30-existing-drafters (section 2b) and serving-engine/experiments/existing_drafters/
 // dflash2_stats.py (the per-op reference). BF16 activations rounded where the reference rounds; FP32 inside.
 // The draft only changes q: the verifier keeps the output exact.
+// Provenance: the DFlash 2 model and weights are by incoai (https://huggingface.co/incoai/Inkling-2-Mini-DFlash2,
+// Apache-2.0). This forward was written from the published weights and configuration; its code was not used.
 #include <cuda_bf16.h>
 #include <math.h>
 #include <stdint.h>

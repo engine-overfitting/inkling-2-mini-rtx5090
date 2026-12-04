@@ -1,6 +1,8 @@
 """Prepare the learned BF16 readout shared with the native single-user draft.
 
 CPU-only, chunked double-precision fold, matching Inkling2MarkovHead.fold.
+The fold formula follows Inkling2MarkovHead.fold in vLLM (https://github.com/vllm-project/vllm, Apache-2.0),
+vllm/models/inkling2/nvidia/dspark.py; this file is an independent implementation, no code is copied.
 Input is the installed, read-only Inkling 2 Mini snapshot. Only valid vocabulary
 rows need a folded correction because padded rows are excluded before sampling.
 """

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Unmodified copy of vllm/renderers/inkling_encoding.py from https://github.com/vllm-project/vllm (commit a3309b3138).
 """Inkling chat-encoding core.
 
 Pure implementation of Inkling chat rendering, kept deliberately free of

@@ -105,6 +105,17 @@ T = 1 under speculation (the engine falls back to plain decoding), saving sessio
 assumes this exact checkpoint and `sm_120a`; it will not run on another card or model without work, which is the
 point. Other model and hardware pairs will get their own repositories under the same organization.
 
+## Provenance of borrowed parts
+
+- `chat/inkling_encoding.py` is an unmodified file of [vLLM](https://github.com/vllm-project/vllm) (Apache-2.0); its
+  header says so. It is the only code copied from another project.
+- The forward pass and the DSpark draft follow the model as defined by the checkpoint and by vLLM's reference
+  implementation of it; they are independent implementations (see the notes at the top of `runtime/src/fwd.rs` and
+  `runtime/src/dspark_context.rs`).
+- The DFlash 2 drafter is a model by incoai ([Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2),
+  Apache-2.0). Its forward here was written from the published weights and configuration; the weights are not included.
+- `tools/gpuprof` uses NVIDIA's CUPTI library, which comes with the CUDA toolkit.
+
 ## License
 
 Apache-2.0, see [LICENSE](LICENSE). `chat/inkling_encoding.py` is from the vLLM project (Apache-2.0).

@@ -5,6 +5,10 @@
 //! visit, so every hook point of the reference has a counterpart here (`Probe::point`): a probe can
 //! compare our tensor with a dump of the reference's and overwrite it (teacher forcing). Numerics are
 //! the v0 ones of `kernels/engine_kernels.cu` (fp64 reductions rounded once, as the reference).
+//!
+//! Provenance: the model architecture is defined by the Inkling 2 Mini checkpoint and its reference implementation in
+//! vLLM (https://github.com/vllm-project/vllm, Apache-2.0). Our reference forward was written against that
+//! implementation and this engine against our reference; no vLLM code is copied here.
 
 use crate::arena::{BoundaryMove, EvictionPolicy, NoEviction, NoMoveError, MIB};
 use crate::cuda::{self, Dim, Function, PinnedBuffer, Stream};

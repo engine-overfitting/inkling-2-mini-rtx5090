@@ -1,5 +1,9 @@
 //! Optional learned-draft committed-context projection, independent of target Session state.
 //!
+//! Provenance: the DSpark draft model (weights: the checkpoint's mtp.safetensors) is defined by its reference
+//! implementation in vLLM (https://github.com/vllm-project/vllm, Apache-2.0), vllm/models/inkling2/nvidia/dspark.py.
+//! The dspark_* modules and kernels here reimplement that computation for this engine; no code is copied.
+//!
 //! Installed Inkling2DSparkModel.precompute_and_store_context_kv / compute_f_rnn:
 //! four target feature taps -> learned BF16-alpha mix/RMSNorm -> three K/V projections;
 //! K alone receives learned head RMSNorm and absolute NeoX RoPE. No query block or MLP runs.
