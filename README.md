@@ -64,6 +64,34 @@ prompt sets and are not comparable with each other.
 How these numbers were taken, what each optimization contributed and what was tried and rejected:
 [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md).
 
+## How a speculative round picks its proposal
+
+Every round makes the same check from scratch; the only thing carried over is whether the previous round was a fully
+accepted copy.
+
+```mermaid
+flowchart TD
+    S([Round starts]) --> M{"Tail of the session log repeats an earlier place (>= 8 tokens)<br/>and more than 3 tokens follow it there?"}
+    M -- no --> D["DFlash 2 drafts a chain of 3"]
+    M -- yes --> K{"Previous round was a copy from the same place,<br/>fully accepted, and >= 15 tokens are left to copy?"}
+    K -- no --> C7["Copy up to 7 tokens<br/>8 verify rows"]
+    K -- yes --> C15["Copy 15 tokens<br/>16 verify rows"]
+    D --> V["The model verifies every proposed position<br/>(exact accept / reject, one multi-row step)"]
+    C7 --> V
+    C15 --> V
+    V --> S
+```
+
+- The session log is everything in the session: the prompt, attached documents and all text generated so far. The
+  copy check does not depend on how the drafter did in earlier rounds.
+- A copy is 7 tokens by default. It is 15 only right after a copy round whose whole chain was accepted, continuing
+  from the same source; a chain of 9 – 14 is cut to 7, because a verify step of 9 – 15 rows costs nearly as much as
+  one of 16. Any rejection ends the streak.
+- Whichever branch proposes, the model verifies every position with the same exact rule, so the output distribution
+  does not change. A wrong copy only wastes that round's rows.
+- The numbers shown are the defaults (`--copy`, `--copy-k`, `--copy-streak`, `--width`); the code is
+  `Copier::propose` in `runtime/src/spec_loop.rs` and `Streak` in `runtime/src/copy_prop.rs`.
+
 ## Run it
 
 Requirements: an RTX 5090, a recent NVIDIA driver, the CUDA 13.0 toolkit (`nvcc`), `rustup` (the toolchain is pinned
