@@ -28,28 +28,38 @@ at long context), BF16 attention projections, FP8 output layer, DFlash 2 as the 
 proposed token verified exactly. Each number is the first reply from a freshly restored session, so nothing can be
 copied from an earlier answer to the same prompt; three seeds × eight kinds of English text.
 
-| context | tok/s, mean of replies | tok/s, pooled | time to first token |
-|---|---:|---:|---:|
-| ~4k | 438.5 | 409.1 | 521 ms |
-| ~240k | 361.0 | 325.6 | 311 ms |
-| ~966k | 197.5 | 183.7 | 1,113 ms |
-| ~1.046M | 169.6 | 151.9 | 1,275 ms |
+| kind of text | ~4k | ~240k | ~966k | ~1.046M |
+|---|---:|---:|---:|---:|
+| chat | 318.9 | 237.3 | 132.2 | 122.0 |
+| prose | 347.8 | 257.0 | 142.5 | 118.3 |
+| code | 369.3 | 283.0 | 161.7 | 127.3 |
+| summarize | 352.2 | 299.4 | 199.7 | 132.9 |
+| reasoning | 409.1 | 328.0 | 206.6 | 181.6 |
+| quote | 451.3 | 318.9 | 204.5 | 154.5 |
+| extract | 495.3 | 484.9 | 232.6 | 191.2 |
+| edit | 750.1 | 666.4 | 316.6 | 321.2 |
+| **balanced** (equal tokens per kind) | **408.8** | **323.5** | **186.2** | **152.8** |
+| time to first token | 521 ms | 311 ms | 1,113 ms | 1,275 ms |
 
-"Mean" weights every reply equally; "pooled" is all tokens divided by all decode time. The draft width is chosen by
-context length: 3 below 700,000 rows, 5 at or above (`--width N` overrides it). Run-to-run spread at the two long
-contexts is several percent.
+tok/s per kind is all tokens divided by all decode time over the three seeds. Quote, extract, edit and summarize
+replies repeat text that is already in the session, so much of them is proposed by copying; that is why they are
+faster. The balanced row is the speed of a workload with the same number of tokens from each kind. The draft width
+is chosen by context length: 3 below 700,000 rows, 5 at or above (`--width N` overrides it). Run-to-run spread at the
+two long contexts is several percent.
 
 **Against vLLM** on the same inputs: the same checkpoint on the same card, vLLM with its own DSpark speculative
-decoding, four kinds of text (code, chat, prose, reasoning) × three seeds. These four are a subset of the eight above,
-so compare within this table only.
+decoding, three seeds, the four kinds both were run on (this engine / vLLM):
 
-| context | this engine | vLLM |
+| kind of text | ~4k | ~240k |
 |---|---:|---:|
-| ~4k | 347.6 | 264.8 |
-| ~240k | 287.5 | 215.1 |
-| ~1M | runs (see above) | does not fit |
+| chat | 286.0 / 211.2 | 249.4 / 153.6 |
+| prose | 315.9 / 264.6 | 295.7 / 223.1 |
+| code | 376.4 / 269.2 | 306.0 / 230.5 |
+| reasoning | 408.4 / 308.5 | 292.6 / 238.8 |
+| **balanced** over these four | **339.9 / 258.6** | **284.1 / 204.9** |
 
-The vLLM numbers are the best we could achieve locally; expert tuning may do better.
+vLLM does not fit at ~1M tokens on this card. Its numbers are the best we could achieve locally; expert tuning may do
+better. This comparison was run on a slightly earlier build, so its engine column differs a little from the table above.
 
 - The maximum context is 1,048,576 tokens, with the drafter loaded.
 - Replies that repeat text from the session (quoting, extracting, editing code) are the fastest, because copied
