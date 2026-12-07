@@ -14,6 +14,10 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
 };
 
+pub mod joint_sidecar;
+pub mod checkpoint;
+pub mod immutable;
+
 pub const STREAM_BUFFER_BYTES: usize = 64 << 20;
 const MAGIC: &[u8; 8] = b"INKLIMG1";
 const RAW_SCHEMA: u32 = 1;
@@ -60,6 +64,11 @@ pub struct ImageReceipt {
     pub host_source_bytes_verified: u64,
     /// Device readback is not performed by normal image attach.
     pub device_bytes_verified: u64,
+    pub joint_sidecar_extents: u64,
+    pub joint_sidecar_encoded_bytes: u64,
+    pub joint_sidecar_allocated_bytes: u64,
+    pub joint_sidecar_raw_equivalent_bytes: u64,
+    pub joint_sidecar_misses: u64,
     pub weights_sha256: String,
     pub config_sha256: String,
     pub computation_sha256: String,
@@ -69,9 +78,11 @@ pub(crate) struct ValidatedImage {
     manifest: Manifest,
     pub tokens: Vec<u32>,
     files: Vec<File>,
+    checkpoint: Option<checkpoint::Objects>,
     path: PathBuf,
     hash: String,
     attempted: Vec<bool>,
+    joint: joint_sidecar::Import,
     payload_bytes_read: u64,
     host_source_bytes_verified: u64,
 }
@@ -98,6 +109,12 @@ impl ValidatedImage {
             payload_bytes_read: self.payload_bytes_read,
             host_source_bytes_verified: self.host_source_bytes_verified,
             device_bytes_verified: 0,
+            joint_sidecar_extents: self.joint.hits,
+            joint_sidecar_encoded_bytes: self.joint.encoded,
+            joint_sidecar_allocated_bytes: self.joint.allocated,
+            joint_sidecar_raw_equivalent_bytes: self.joint.hits
+                * crate::kv::joint_kv_store::codec::RAW_BYTES as u64,
+            joint_sidecar_misses: self.joint.misses,
             weights_sha256: hex(&self.manifest.identity.weights),
             config_sha256: hex(&self.manifest.identity.config),
             computation_sha256: hex(&self.manifest.identity.computation),
@@ -159,6 +176,27 @@ impl ValidatedImage {
             return Err("payload load already attempted; reopen the image to retry".into());
         }
         *attempted = true;
+        if let Some(objects) = &self.checkpoint {
+            if let Some(blob) = objects.refs.get(&i) {
+                let raw = immutable::read(&objects.store, blob, true)?;
+                if raw.len() as u64 != r.bytes || blob.raw != r.sha {
+                    return Err("checkpoint source mismatch".into());
+                }
+                let mut start = 0;
+                for span in spans {
+                    let mut done = 0;
+                    while done < span.bytes {
+                        let n = (span.bytes - done).min(buffer.len() as u64) as usize;
+                        mem.write(span.loc.add(done), &raw[start..start + n])?;
+                        start += n;
+                        done += n as u64;
+                    }
+                }
+                self.payload_bytes_read += blob.used;
+                self.host_source_bytes_verified += r.bytes;
+                return Ok(());
+            }
+        }
         let f = self.files.get_mut(i).ok_or("missing payload file")?;
         let mut hash = HashSink::new()?;
         for span in spans {
@@ -734,7 +772,7 @@ impl Manifest {
                     .checked_mul(match dtype {
                         ExtentFormat::Fp8 => 1,
                         ExtentFormat::Bf16 => 2,
-                        ExtentFormat::Nvfp4 | ExtentFormat::Fp8KNv4V | ExtentFormat::Fp8KS0 => unreachable!("v1 decoder refuses packed"),
+                        ExtentFormat::Nvfp4 | ExtentFormat::Fp8KNv4V | ExtentFormat::Fp8KS0 | ExtentFormat::JointFp8 => unreachable!("v1 decoder refuses packed"),
                     })
                     .ok_or("CORRUPT_CHECKPOINT: legacy row byte overflow")?
             };
@@ -914,9 +952,65 @@ fn save_with_buffer<M: Mem>(
     read_failed: &mut bool,
     buffer: &mut [u8],
 ) -> Result<ImageReceipt, String> {
+    if spans.len() != state.records() { return Err("payload count mismatch".into()); }
+    for (i, record) in spans.iter().enumerate() {
+        validate_spans(record, state.record_bytes(i)?)?;
+    }
+    save_records(path, identity, tokens, revision, state, buffer.len(), |i, emit| {
+        stream_spans(mem, &spans[i], buffer, read_failed, emit)
+    })
+}
+
+fn stream_spans<M: Mem>(
+    mem: &mut M, regions: &[Span], buffer: &mut [u8], read_failed: &mut bool,
+    emit: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    for span in regions {
+        let mut done = 0;
+        while done < span.bytes {
+            let n = (span.bytes - done).min(buffer.len() as u64) as usize;
+            if let Err(e) = mem.read(span.loc.add(done), &mut buffer[..n]) {
+                *read_failed = true;
+                return Err(e);
+            }
+            emit(&buffer[..n])?;
+            done += n as u64;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn save_joint<M: Mem>(
+    path: &Path, identity: Identity, tokens: &[u32], revision: u64, state: StateDesc,
+    kv: &mut crate::kv::KvManager<M>, read_failed: &mut bool, buffer: &mut [u8],
+) -> Result<ImageReceipt, String> {
+    let records = (0..state.records()).map(|i| {
+        if kv.kinds[0].log.get(i).is_some_and(|h| h.ext.dtype == ExtentFormat::JointFp8) {
+            Ok(None)
+        } else {
+            let spans = kv.image_export_spans(&state, i)?;
+            validate_spans(&spans, state.record_bytes(i)?)?;
+            Ok(Some(spans))
+        }
+    }).collect::<Result<Vec<_>, String>>()?;
+    save_records(path, identity, tokens, revision, state, buffer.len(), |i, emit| {
+        if let Some(regions) = &records[i] {
+            stream_spans(&mut kv.mem, regions, buffer, read_failed, emit)
+        } else {
+            let raw = kv.joint_raw_extent(i).inspect_err(|_| *read_failed = true)?;
+            emit(&raw)
+        }
+    })
+}
+
+fn save_records(
+    path: &Path, identity: Identity, tokens: &[u32], revision: u64, state: StateDesc,
+    buffer_bytes: usize,
+    mut read: impl FnMut(usize, &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String>,
+) -> Result<ImageReceipt, String> {
     if tokens.iter().any(|&t| t as usize >= crate::fwd::VOCAB)
-        || buffer.is_empty()
-        || buffer.len() > STREAM_BUFFER_BYTES
+        || buffer_bytes == 0
+        || buffer_bytes > STREAM_BUFFER_BYTES
     {
         return Err("invalid tokens/I/O buffer".into());
     }
@@ -935,12 +1029,6 @@ fn save_with_buffer<M: Mem>(
         });
     }
     manifest.validate()?;
-    if spans.len() != manifest.records.len() {
-        return Err("payload count mismatch".into());
-    }
-    for (s, r) in spans.iter().zip(&manifest.records) {
-        validate_spans(s, r.bytes)?;
-    }
     let path = image_path(path, true)?;
     io(fs::create_dir(&path))?;
     let mut tf = new_file(&path.join("tokens.u32"))?;
@@ -952,22 +1040,16 @@ fn save_with_buffer<M: Mem>(
     }
     io(tf.sync_all())?;
     manifest.tokens_sha = th.finish()?;
-    for (i, regions) in spans.iter().enumerate() {
+    for i in 0..manifest.records.len() {
         let mut f = new_file(&path.join(manifest.state.record_name(i)))?;
         let mut hash = HashSink::new()?;
-        for span in regions {
-            let mut done = 0;
-            while done < span.bytes {
-                let n = (span.bytes - done).min(buffer.len() as u64) as usize;
-                if let Err(e) = mem.read(span.loc.add(done), &mut buffer[..n]) {
-                    *read_failed = true;
-                    return Err(e);
-                }
-                io(f.write_all(&buffer[..n]))?;
-                hash.update(&buffer[..n])?;
-                done += n as u64;
-            }
-        }
+        let mut remaining = manifest.records[i].bytes;
+        read(i, &mut |chunk| {
+            remaining = remaining.checked_sub(chunk.len() as u64).ok_or("image payload too long")?;
+            io(f.write_all(chunk))?;
+            hash.update(chunk)
+        })?;
+        if remaining != 0 { return Err("image payload too short".into()); }
         io(f.sync_all())?;
         manifest.records[i].sha = hash.finish()?;
     }
@@ -1000,6 +1082,11 @@ fn save_with_buffer<M: Mem>(
         payload_bytes_read: 0,
         host_source_bytes_verified: 0,
         device_bytes_verified: 0,
+        joint_sidecar_extents: 0,
+        joint_sidecar_encoded_bytes: 0,
+        joint_sidecar_allocated_bytes: 0,
+        joint_sidecar_raw_equivalent_bytes: 0,
+        joint_sidecar_misses: 0,
         weights_sha256: hex(&manifest.identity.weights),
         config_sha256: hex(&manifest.identity.config),
         computation_sha256: hex(&manifest.identity.computation),
@@ -1042,10 +1129,14 @@ pub(crate) fn validate(
     if tokens.iter().any(|&t| t as usize >= crate::fwd::VOCAB) {
         return Err("token outside vocabulary".into());
     }
+    let checkpoint = checkpoint::open(&path, &raw, &m)?;
     let mut files = Vec::new();
     for (i, r) in m.records.iter().enumerate() {
-        let f = regular_file(&path.join(m.state.record_name(i)))?;
-        if io(f.metadata())?.len() != r.bytes {
+        let (record_path, bytes) = checkpoint.as_ref()
+            .and_then(|objects| objects.path(i))
+            .unwrap_or_else(|| (path.join(m.state.record_name(i)), r.bytes));
+        let f = regular_file(&record_path)?;
+        if io(f.metadata())?.len() != bytes {
             return Err("CORRUPT_CHECKPOINT: payload length mismatch".into());
         }
         // No payload read here: load_record checks the exact buffers uploaded
@@ -1057,8 +1148,10 @@ pub(crate) fn validate(
         manifest: m,
         tokens,
         files,
+        checkpoint,
         path,
         hash: hex(&hash_bytes(&raw)?),
+        joint: joint_sidecar::Import::default(),
         attempted,
         payload_bytes_read: 0,
         host_source_bytes_verified: 0,

@@ -141,6 +141,8 @@ pub struct Session {
     pub tokens: Vec<u32>,
     pub revision: u64,
     snaps: Vec<Option<(Snapshot, Vec<u32>)>>,
+    #[cfg(feature = "joint-checkpoint")]
+    checkpoint_anchor: Option<(std::path::PathBuf, String, u64, u64)>,
     /// argmax of the logits for the next position (valid when `has_logits`)
     next_greedy: u32,
     has_logits: bool,
@@ -178,7 +180,7 @@ impl Session {
         if let Err(e) = eng.kv.reset() { return Err(eng.poison_session_state(e)); }
         if let Err(e) = eng.on_session_reset() { return Err(eng.poison_session_state(e)); }
         crate::util::start_mark("session: new");
-        Ok(Session { tokens: vec![], revision: 0, snaps: vec![], next_greedy: 0, has_logits: false, next_logit_row: 0 })
+        Ok(Session { tokens: vec![], revision: 0, snaps: vec![], #[cfg(feature = "joint-checkpoint")] checkpoint_anchor: None, next_greedy: 0, has_logits: false, next_logit_row: 0 })
     }
 
     fn check_state(&self, eng: &Engine) -> Result<(),String> {
@@ -197,6 +199,31 @@ impl Session {
         -> Result<crate::session_image::ImageReceipt,String> {
         self.check_state(eng)?;
         eng.save_session_image(path,&self.tokens,self.revision)
+    }
+
+    #[cfg(feature = "joint-checkpoint")]
+    pub fn save_checkpoint(&mut self, eng: &mut Engine, name: &str, missing: crate::session_image::checkpoint::MissingPolicy)
+        -> Result<crate::session_image::checkpoint::Receipt, String> {
+        self.check_state(eng)?;
+        let receipt = eng.save_joint_checkpoint(name, &self.tokens, self.revision, missing)?;
+        self.checkpoint_anchor = Some((receipt.generation.clone(), receipt.canonical_manifest_sha256.clone(), self.revision, eng.kv.epoch));
+        Ok(receipt)
+    }
+
+    /// Release the resident target after its current generation has been saved. The returned
+    /// path can be passed to attach_image. Speculative state belongs to the caller.
+    #[cfg(feature = "joint-checkpoint")]
+    pub fn evict_checkpointed_target(&mut self, eng: &mut Engine) -> Result<std::path::PathBuf, String> {
+        self.check_state(eng)?;
+        let (path, digest, revision, epoch) = self.checkpoint_anchor.as_ref().ok_or("save a checkpoint before eviction")?;
+        if self.revision != *revision || eng.kv.epoch != *epoch || self.snaps.iter().any(Option::is_some) {
+            return Err("checkpoint eviction requires the saved revision with no live session snapshot".into());
+        }
+        eng.check_checkpoint_eviction(path, digest, &self.tokens, *revision)?;
+        let path = path.clone();
+        *self = Session::new(eng)?;
+        eng.kv.elastic.release_free_kv();
+        Ok(path)
     }
 
     /// Attach only to an empty session without in-process snapshot handles. No prefix forward.
@@ -359,6 +386,10 @@ impl Session {
             eng_cell.borrow_mut().prepare_adaptive_chunk(remaining)
         }, |chunk, rows| {
             let mut eng = eng_cell.borrow_mut();
+            #[cfg(feature = "placement-bench")]
+            if capacity_shape_trace() {
+                eprintln!("CAPACITY_APPEND pos={} input_rows={} logit_rows={rows} features={capture_features}", eng.kv.n, chunk.len());
+            }
             let output = if capture_features {
                 eng.forward_with_dspark_features(chunk, rows, &mut NoEviction).map(|(ids, _)| ids)
             } else {
@@ -396,6 +427,16 @@ impl Session {
     }
 
     fn sample(&self, eng: &Engine, s: Sampling, pos: usize) -> Result<u32, String> {
+        #[cfg(feature = "placement-bench")]
+        if capacity_shape_trace() {
+            let logits = eng.logits_host(self.next_logit_row + 1)?;
+            let row = &logits[self.next_logit_row * VOCAB..][..VOCAB];
+            let bytes = unsafe {
+                std::slice::from_raw_parts(row.as_ptr().cast::<u8>(), std::mem::size_of_val(row))
+            };
+            let digest = crate::session_image::hash_parts(&[bytes])?;
+            eprintln!("PLAIN_TARGET_DIGEST pos={pos} sha256={}", crate::session_image::hex(&digest));
+        }
         match s {
             Sampling::Greedy => Ok(self.next_greedy),
             Sampling::Temperature { t, seed } => {
@@ -785,7 +826,7 @@ mod tests {
 
     // Construct just the session metadata; no Engine, CUDA context or model is needed.
     fn pending_session() -> Session {
-        Session { tokens: vec![11, 22, 33, 44], revision: 17, snaps: vec![None],
+        Session { tokens: vec![11, 22, 33, 44], revision: 17, snaps: vec![None], #[cfg(feature = "joint-checkpoint")] checkpoint_anchor: None,
                   next_greedy: 55, has_logits: true, next_logit_row: 0 }
     }
 
@@ -924,4 +965,11 @@ mod tests {
         assert_eq!(session.tokens, [11, 22, 33, 44]);
         assert_eq!(session.revision, 17);
     }
+}
+
+
+#[cfg(feature = "placement-bench")]
+fn capacity_shape_trace() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("INKLING_CAPACITY_TRACE").as_deref() == Ok("1"))
 }

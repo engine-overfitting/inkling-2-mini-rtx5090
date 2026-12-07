@@ -175,8 +175,19 @@ CHARS_PER_TOKEN = 3.43  # first guess; the chunk is re-cut after one real tokeni
 
 
 def binder_body():
-    t = BINDER.read_text(encoding="utf-8")
-    return t[t.index("Document: "):]
+    path = Path(os.environ.get("CHAT_FILL_DOC") or BINDER)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise FileNotFoundError(
+            f"Fill document missing at {path}. Place a UTF-8 text file there or set CHAT_FILL_DOC to its path."
+        ) from None
+    # Our generated dossier repeats BINDER_INTRO in the chat frame. Keep user-provided text intact.
+    if text.startswith(BINDER_INTRO):
+        body = text[len(BINDER_INTRO):].lstrip("\n")
+        if body.startswith("Document: "):
+            return body
+    return text
 
 
 def _find(seq, sub):

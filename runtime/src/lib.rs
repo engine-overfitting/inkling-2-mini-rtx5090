@@ -5,6 +5,8 @@ pub mod engine;
 pub mod fwd;
 pub mod tf;
 pub mod kernels;
+#[cfg(feature = "joint-fp8")]
+mod joint_kv_scan;
 pub mod kv;
 pub mod kvrun;
 pub mod kvtest;

@@ -62,6 +62,7 @@ impl StateDesc {
                 }
                 Ok(576)
             }
+            ExtentFormat::JointFp8 => Err("CORRUPT_CHECKPOINT: joint FP8 is a resident format".into()),
             ExtentFormat::Fp8KNv4V | ExtentFormat::Fp8KS0 => {
                 Err("CORRUPT_CHECKPOINT: fp8k packed image persistence not yet supported".into())
             }
@@ -267,7 +268,8 @@ impl<M: Mem> KvManager<M> {
                 || e.e != self.cfg.e
                 || e.streams != g.streams
                 || e.row_bytes != g.row_bytes(e.dtype)
-                || (e.dtype == ExtentFormat::Nvfp4 && *e.state.lock().unwrap() == ExtentState::Open)
+                || (e.dtype == ExtentFormat::JointFp8 && rows != e.e)
+                || (e.dtype.is_packed() && *e.state.lock().unwrap() == ExtentState::Open)
                 || !e
                     .claims
                     .lock()
@@ -278,7 +280,7 @@ impl<M: Mem> KvManager<M> {
                 return Err("invalid resident extent ownership/geometry".into());
             }
             extents.push(ExtentDesc {
-                dtype: e.dtype,
+                dtype: if e.dtype == ExtentFormat::JointFp8 { ExtentFormat::Fp8 } else { e.dtype },
                 rows,
                 row_bytes: e.row_bytes,
             });
@@ -327,6 +329,9 @@ impl<M: Mem> KvManager<M> {
         let mut out = Vec::new();
         if i < d.extents.len() {
             let h = logs.get(i).ok_or("unallocated image extent")?;
+            if h.ext.dtype == ExtentFormat::JointFp8 {
+                return Err("joint image export needs the original FP8 payload".into());
+            }
             for s in 0..d.streams {
                 for kv in 0..2 {
                     out.push(Span {
@@ -396,6 +401,62 @@ impl<M: Mem> KvManager<M> {
         owner.logs.push(Held::new(ext, owner.holder, x.rows));
         Ok(mv)
     }
+    pub(crate) fn image_allocate_next_with_joint(
+        &mut self,
+        owner: &mut ImportOwner,
+        packed: Option<&crate::session_image::joint_sidecar::JointPayload>,
+        policy: &mut dyn EvictionPolicy,
+    ) -> Result<BoundaryMove, String> {
+        let Some(p) = packed else {
+            return self.image_allocate_next(owner, policy);
+        };
+        let index = owner.allocated();
+        if p.index != index
+            || self.elastic.kv_unit() != super::joint_kv_store::codec::QUANTUM as u64
+            || self.far_seal_pending()
+            || owner.publication_started
+            || owner.desc.extents.get(index).is_none_or(|e| {
+                e.dtype != ExtentFormat::Fp8 || e.rows != 4096 || e.row_bytes != 1024
+            })
+            || (owner.desc.e, owner.desc.streams) != (4096, 8)
+        {
+            return Err("joint private import geometry/ownership mismatch".into());
+        }
+        let bytes = p.allocated() as u64;
+        let (units, movement) = self
+            .elastic
+            .alloc_kv(bytes / self.elastic.kv_unit(), 1, policy)?;
+        let ext = Arc::new(Extent {
+            id: next_id(),
+            supersedes: None,
+            kind: 0,
+            dtype: ExtentFormat::JointFp8,
+            streams: 8,
+            e: 4096,
+            row_bytes: 1024,
+            units,
+            state: Mutex::new(ExtentState::Full),
+            claims: Mutex::new(Vec::new()),
+        });
+        owner.logs.push(Held::new(ext, owner.holder, 4096));
+        Ok(movement)
+    }
+
+    pub(crate) fn image_joint_dest(
+        &self,
+        owner: &ImportOwner,
+        index: usize,
+    ) -> Result<(Loc, u64), String> {
+        let h = owner
+            .logs
+            .get(index)
+            .ok_or("missing private import allocation")?;
+        if owner.publication_started || h.ext.dtype != ExtentFormat::JointFp8 {
+            return Err("unexpected destination for joint image upload".into());
+        }
+        Ok((Loc::dev(h.ext.units.offset), h.ext.units.bytes))
+    }
+
     pub(crate) fn image_import_spans(
         &self,
         owner: &ImportOwner,
@@ -408,6 +469,10 @@ impl<M: Mem> KvManager<M> {
             return Err("image allocations incomplete".into());
         }
         for (h, x) in owner.logs.iter().zip(&owner.desc.extents) {
+            // A full record has no unwritten suffix, including joint storage.
+            if x.rows == h.ext.e {
+                continue;
+            }
             for s in 0..h.ext.streams {
                 for kv in 0..2 {
                     self.mem.zero(

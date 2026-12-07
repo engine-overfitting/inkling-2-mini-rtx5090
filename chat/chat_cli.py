@@ -81,6 +81,7 @@ class Chat:
         self.last = None  # result of the latest reply
         self.rng = random.Random()
         self.notice = None
+        self.append_turn = False
         self.ready = False
 
     # ---- plumbing
@@ -121,10 +122,14 @@ class Chat:
             elif on_line:
                 on_line(l)
             if l.startswith(prefix):
+                if l.startswith(("OK append ", "OK reset ")):
+                    self.eng_width = int(acc.kv(l).get("width", self.eng_width))
                 return l
 
     def _info(self, l):
         f = acc.kv(l)
+        if "append_turn" in f:
+            self.append_turn = f["append_turn"] == "1"
         if "drafters" in f:
             self.loaded = [] if f["drafters"] == "none" else f["drafters"].split(",")
             self.eng_drafter = f.get("active", "none")
@@ -211,7 +216,8 @@ class Chat:
 
         try:
             for i in range(0, len(delta), core.SLICE):
-                self.send("append " + " ".join(map(str, delta[i:i + core.SLICE])))
+                command = "append_turn " if i == 0 and self.append_turn else "append "
+                self.send(command + " ".join(map(str, delta[i:i + core.SLICE])))
                 try:
                     l = self._until("OK append")
                 except KeyboardInterrupt:  # finish reading the message so the chat stays well formed
@@ -311,6 +317,7 @@ class Chat:
                 elif l.startswith("ERR"):
                     raise EngineError(l[4:])
             f = acc.kv(done)
+            self.eng_width = int(f.get("width", self.eng_width))
             tot["n"] += int(f.get("n", 0))
             tot["ms"] += float(f.get("rest_ms", 0)) + (float(f.get("ttft_ms", 0)) if tot["slices"] else 0.0)
             tot["rounds"] += int(f.get("rounds", 0))

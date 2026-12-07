@@ -45,6 +45,11 @@ pub fn dflash2_path(explicit: Option<&Path>) -> Option<PathBuf> {
         .or_else(|| std::env::var_os("WS").map(|ws| PathBuf::from(ws).join("weights/dflash2/model.safetensors")))
 }
 
+/// Default neural proposals per round, reevaluated at the live target KV frontier.
+pub fn default_width_for(kv_n: u64) -> usize {
+    if kv_n < crate::fwd::LONG_KV_FRONTIER { 3 } else { 5 }
+}
+
 impl Default for Drafter {
     fn default() -> Self { Self::DFlash2 }
 }
@@ -56,11 +61,9 @@ impl Drafter {
     pub fn parse(s: &str) -> Option<Drafter> {
         match s { "dspark" => Some(Drafter::DSpark), "dflash2" => Some(Drafter::DFlash2), _ => None }
     }
-    /// DFlash 2 width 3 averaged 285.116 tok/s across four contexts and eight equal-weight texts
-    /// with FP8 target/KV (width 5: 272.936). DSpark width 3 is its explicit-start baseline.
-    /// The per-round controller (`drafter NAME auto`, runtime/src/width_ctl.rs) stays opt-in.
+    /// Width for an empty session, retained for callers without a KV frontier.
     pub fn default_width(self) -> usize {
-        match self { Drafter::DSpark => 3, Drafter::DFlash2 => 3 }
+        default_width_for(0)
     }
 }
 
@@ -228,10 +231,11 @@ pub fn dspark_draft_verify<'a>(session: &mut Session, eng: &'a mut Engine, ctx: 
     readout: &mut DSparkReadout, ver: &DeviceVerifier, anchor: u32, steps: usize, left: usize, stop: &[u32], seed: u64)
     -> Result<Verified<'a>, String> {
     let t = Instant::now();
-    let view = ctx.view()?;
-    let qrows = query.run(eng, &view, anchor)?;
-    let prop = readout.propose_device(eng, &qrows, &view, seed, steps)?;
-    drop(qrows);
+    let prop = eng.with_draft_alias_swap(|target| {
+        let view = ctx.view()?;
+        let qrows = query.run(target, &view, anchor)?;
+        readout.propose_device(target, &qrows, &view, seed, steps)
+    })?;
     let dms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
     let (block, f) = session.verify_sampled_block_device(eng, ver, &prop.ids, prop.q_rows, prop.ids_ptr, left, stop, seed, true)?;
@@ -243,7 +247,7 @@ pub fn dspark_draft_verify<'a>(session: &mut Session, eng: &'a mut Engine, ctx: 
 pub fn dflash2_draft_verify<'a>(session: &mut Session, eng: &'a mut Engine, x: &mut DFlash2, ver: &DeviceVerifier,
     anchor: u32, steps: usize, left: usize, stop: &[u32], seed: u64) -> Result<Verified<'a>, String> {
     let t = Instant::now();
-    let prop = x.propose(eng, anchor, seed, steps)?;
+    let prop = eng.with_draft_alias_swap(|target| x.propose(target, anchor, seed, steps))?;
     let dms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
     let (block, f) = session.verify_sampled_block_device(eng, ver, &prop.ids, prop.q_rows, prop.ids_ptr, left, stop, seed, true)?;
@@ -345,6 +349,12 @@ mod tests {
         assert_eq!(phase_after(1, &[7, END_MESSAGE], true), 0);
         assert_eq!(phase_after(1, &[7, END_MESSAGE], false), 1); // dspark_loop's rule keeps the phase until text
         assert_eq!(phase_after(0, &[THINK, 1, END_MESSAGE, 200001, TEXT, 9], true), 2);
+    }
+
+    #[test]
+    fn default_width_tracks_the_live_kv_frontier() {
+        let frontiers = [0, 699_999, 700_000, 700_001, 1_048_576, 4096, 966_000];
+        assert_eq!(frontiers.map(default_width_for), [3, 3, 5, 5, 5, 3, 5]);
     }
 
     #[test]

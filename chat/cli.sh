@@ -14,7 +14,9 @@ export CHAT_ENGINE_COMMIT="${CHAT_ENGINE_COMMIT:-$(git -C "$HERE" rev-parse --sh
 mkdir -p "$WS/.cache/chat"
 EXTRA=()
 case "${1:-}" in ""|-*|serve|repl)
-  if [ ! -f "$CHAT_DFLASH2" ] && [[ " $* " != *" --drafter "* ]]; then
+  # fall back only when the caller chose neither a drafter nor a DFlash 2 file (argparse accepts "--x V" and "--x=V")
+  if [ ! -f "$CHAT_DFLASH2" ] && [[ " $* " != *" --drafter "* && " $* " != *" --drafter="* \
+       && " $* " != *" --dflash2 "* && " $* " != *" --dflash2="* ]]; then
     echo "DFlash 2 weights not found at $CHAT_DFLASH2: using DSpark" >&2; EXTRA=(--drafter dspark)
   fi ;;
 esac

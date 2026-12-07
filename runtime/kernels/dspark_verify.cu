@@ -111,32 +111,62 @@ extern "C" __global__ void __launch_bounds__(256) dv_norm(
   __threadfence();
   // ---- merge normalizers: one thread per distribution (the merge used to run serially on one
   // thread, ~0.05 ms per distribution in fp64)
-  __shared__ double smx[MAXD], slg[MAXD];
-  __shared__ uint32_t sbad[MAXD];
+  // Task verify-sampler-inf: all 256 threads first stage the partials, the bad flags, the draft
+  // entries p_i(d_i), q_i(d_i) and the accept-domain logs into shared memory, so the serial parts
+  // below run on shared memory instead of chains of dependent L2 loads, and the fp64 exp of the
+  // merge runs on all threads. The arithmetic and the order of every sum are unchanged, so every
+  // value is bit-identical to the old kernel (kernel parity: experiments/verify_sampler_inf).
+  __shared__ MS spart[MAXD * NB];
+  __shared__ double smx[MAXD], slg[MAXD], slu[MAXK], sterm[MAXD * NB];
+  __shared__ float spd[MAXK], sqd[MAXK];
+  __shared__ uint32_t sbad[MAXD], sflag[MAXD], sid[MAXK], sstop[8];
   const int nd = 2 * k + 1;
+  for (int t = threadIdx.x; t < nd * NB; t += 256) spart[t] = {__ldcg(&part[t].m), __ldcg(&part[t].s)};
+  if (threadIdx.x < nd) sflag[threadIdx.x] = __ldcg(&bad[threadIdx.x]);
+  if (threadIdx.x >= 32 && threadIdx.x < 32 + k) {
+    // the same expression the walk evaluated (lazily) before: a stateless hash of (seed, position + i)
+    const int i = threadIdx.x - 32;
+    slu[i] = log(dv_uniform(seed, position + i, D_ACCEPT, 0));
+    const uint32_t id = ids[i];
+    sid[i] = id;
+    spd[i] = id < (uint32_t)vocab ? p[(size_t)i * vocab + id] : 0.f;
+    sqd[i] = id < (uint32_t)vocab ? q[(size_t)i * vocab + id] : 0.f;
+  }
+  if (threadIdx.x >= 64 && threadIdx.x < 64 + nstop) sstop[threadIdx.x - 64] = stop[threadIdx.x - 64];
+  __syncthreads();
   if (threadIdx.x < nd) {
     const int r = threadIdx.x;
     double M = -INFINITY;
-    for (int c = 0; c < NB; ++c) M = fmax(M, __ldcg(&part[r * NB + c].m));
+    for (int c = 0; c < NB; ++c) M = fmax(M, spart[r * NB + c].m);
+    smx[r] = M;
+  }
+  __syncthreads();
+  // the 32 factors exp(m_c - M) of every distribution in parallel (the same fp64 call, so the same
+  // bits); thread r then accumulates S += s_c * e_c in the old order c = 0..NB-1, written as before
+  // so that the multiply-add is compiled the same way (fused or not) as in the old loop
+  for (int t = threadIdx.x; t < nd * NB; t += 256) {
+    const double M = smx[t / NB], m = spart[t].m;
+    sterm[t] = (M != -INFINITY && m != -INFINITY) ? exp(m - M) : 0.0;
+  }
+  __syncthreads();
+  if (threadIdx.x < nd) {
+    const int r = threadIdx.x;
+    const double M = smx[r];
     double S = 0.0;
     if (M != -INFINITY)
-      for (int c = 0; c < NB; ++c) {
-        const double m = __ldcg(&part[r * NB + c].m);
-        if (m != -INFINITY) S += __ldcg(&part[r * NB + c].s) * exp(m - M);
-      }
-    smx[r] = M;
+      for (int c = 0; c < NB; ++c)
+        if (spart[r * NB + c].m != -INFINITY) S += spart[r * NB + c].s * sterm[r * NB + c];
     slg[r] = log(S);
-    sbad[r] = __ldcg(&bad[r]) ? 1u : (M == -INFINITY ? 2u : 0u);
+    sbad[r] = sflag[r] ? 1u : (M == -INFINITY ? 2u : 0u);
     bad[r] = 0;
   }
   __syncthreads();
   if (threadIdx.x != 0) return;
   counter[0] = 0;
-  double mx[MAXD], lg[MAXD];
+  const double* mx = smx;
+  const double* lg = slg;
   uint32_t status = ST_OK;
   for (int r = 0; r < nd; ++r) {
-    mx[r] = smx[r];
-    lg[r] = slg[r];
     if (sbad[r] == 1u) status = ST_INVALID_LOGIT;
     else if (sbad[r] == 2u && status == ST_OK) status = ST_EMPTY_SUPPORT;
   }
@@ -150,19 +180,17 @@ extern "C" __global__ void __launch_bounds__(256) dv_norm(
     c.mode = MODE_BONUS;
     c.row = k;
     for (int i = 0; i < k; ++i) {
-      const uint32_t id = ids[i];
+      const uint32_t id = sid[i];
       if (id >= (uint32_t)vocab) { c.status = ST_SHAPE; c.mode = MODE_ERROR; break; }
-      const float* pr = p + (size_t)i * vocab;
-      const float* qr = q + (size_t)i * vocab;
-      if (qr[id] == -INFINITY) { c.status = ST_ZERO_Q; c.mode = MODE_ERROR; break; }
-      const double lp = ((double)pr[id] - mx[i]) - lg[i];
-      const double lq = ((double)qr[id] - mx[k + 1 + i]) - lg[k + 1 + i];
+      if (sqd[i] == -INFINITY) { c.status = ST_ZERO_Q; c.mode = MODE_ERROR; break; }
+      const double lp = ((double)spd[i] - mx[i]) - lg[i];
+      const double lq = ((double)sqd[i] - mx[k + 1 + i]) - lg[k + 1 + i];
       const double lr = lp - lq;
-      if (lr >= 0.0 || log(dv_uniform(seed, position + i, D_ACCEPT, 0)) < lr) {
+      if (lr >= 0.0 || slu[i] < lr) {
         c.tokens[i] = id;
         c.accepted += 1;
         bool st = false;
-        for (int s = 0; s < nstop; ++s) st |= stop[s] == id;
+        for (int s = 0; s < nstop; ++s) st |= sstop[s] == id;
         if (st) { c.mode = MODE_DONE; break; }
       } else {
         c.mode = MODE_RESIDUAL;
@@ -199,8 +227,17 @@ extern "C" __global__ void __launch_bounds__(256) dv_draw(
       const double a = ((double)pr[j] - c.pmax) - c.plog;
       double w;
       if (c.mode == MODE_RESIDUAL) {
-        const double b = ((double)qr[j] - c.qmax) - c.qlog;
-        w = a <= b ? -INFINITY : a + log(-expm1(b - a));
+        // Task verify-sampler-inf: outside the proposal support (q = -inf, all but 16 entries)
+        // b - a = -inf, -expm1(-inf) = 1 and log(1) = 0 exactly, so w = a + 0 = a; skip the fp64
+        // expm1 / log there (~10 us measured). Same value (up to the sign of a zero a, which no
+        // comparison below can see).
+        const float qf = qr[j];
+        if (qf == -INFINITY) {
+          w = a;
+        } else {
+          const double b = ((double)qf - c.qmax) - c.qlog;
+          w = a <= b ? -INFINITY : a + log(-expm1(b - a));
+        }
       } else {
         w = a;
       }
@@ -230,8 +267,32 @@ extern "C" __global__ void __launch_bounds__(256) dv_draw(
     last = atomicAdd(counter, 1u) == DRAW_CTAS - 1;
   }
   __syncthreads();
-  if (!last || threadIdx.x != 0) return;
+  if (!last) return;
   __threadfence();
+  // Task verify-sampler-inf: the last CTA merges the DRAW_CTAS partials with all its threads (the
+  // single-thread loop of dependent L2 loads cost ~28 us measured). The merge is an exact argmax
+  // under a total order (larger value, then smaller index), so any merge order gives the same
+  // winner as the old serial loop.
+  double b = -INFINITY;
+  uint32_t bidx = 0xffffffffu;
+  for (int t = threadIdx.x; t < DRAW_CTAS; t += 256) {
+    const double v = __ldcg(&pv[t]);
+    const uint32_t i = __ldcg(&pi[t]);
+    if (v > b || (v == b && i < bidx)) b = v, bidx = i;
+  }
+  bv[threadIdx.x] = b;
+  bi[threadIdx.x] = bidx;
+  __syncthreads();
+  for (int s = 128; s; s >>= 1) {
+    if (threadIdx.x < s) {
+      const double ov = bv[threadIdx.x + s];
+      const uint32_t oi = bi[threadIdx.x + s];
+      if (ov > bv[threadIdx.x] || (ov == bv[threadIdx.x] && oi < bi[threadIdx.x])) bv[threadIdx.x] = ov, bi[threadIdx.x] = oi;
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x != 0) return;
+  bidx = bi[0];
   counter[0] = 0;
   Decision o;
   o.status = c.status;
@@ -240,13 +301,6 @@ extern "C" __global__ void __launch_bounds__(256) dv_draw(
   for (int i = 0; i <= MAXK; ++i) o.tokens[i] = c.tokens[i];
   o.len = c.accepted;
   if (c.mode == MODE_RESIDUAL || c.mode == MODE_BONUS) {
-    double b = -INFINITY;
-    uint32_t bidx = 0xffffffffu;
-    for (int k = 0; k < DRAW_CTAS; ++k) {
-      const double v = __ldcg(&pv[k]);
-      const uint32_t i = __ldcg(&pi[k]);
-      if (v > b || (v == b && i < bidx)) b = v, bidx = i;
-    }
     if (__ldcg(flag)) o.status = ST_INVALID_LOGIT;
     else if (bidx == 0xffffffffu) o.status = c.mode == MODE_RESIDUAL ? ST_EMPTY_RESIDUAL : ST_EMPTY_SUPPORT;
     o.tokens[c.row] = bidx;

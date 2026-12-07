@@ -256,12 +256,30 @@ extern "C" __global__ void df_topk_merge(const float* pv, const int* pi, float* 
 // ---------------------------------------------------------------- selector
 // scores[e][p][c] = 30 tanh((unary[e][c] + sum_r A[pred][r] hp[e][r] B[cand[e][c]][r]) / 30),
 // pred = anchor (e = 0) or cand[e-1][p]. grid (7, 16), 512 threads (warp = candidate c, lane = 8 ranks).
-extern "C" __global__ void df_select(const B* hp, long hps, const B* A, const B* Bt, const int* cand, const float* unary,
-                                     const unsigned* ids, float* scores) {
+constexpr int SELECT_PRED_ROWS = 1 + (BLOCK - 2) * TOPK;
+constexpr int SELECT_SUCC_ROWS = (BLOCK - 1) * TOPK;
+
+// One warp copies one 512-byte BF16 row. Source IDs are the current top-k and the anchor.
+extern "C" __global__ void df_gather_selector_rows(const B* a, const B* b, const int* cand,
+                                                   const unsigned* ids, B* packed) {
   PDL();
+  const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  if (row >= SELECT_PRED_ROWS + SELECT_SUCC_ROWS) return;
+  const bool pred = row < SELECT_PRED_ROWS;
+  const int id = pred ? (row == 0 ? (int)ids[0] : cand[row - 1]) : cand[row - SELECT_PRED_ROWS];
+  const int lane = threadIdx.x % 32;
+  static_assert(R * sizeof(B) == 32 * sizeof(uint4));
+  const uint4* src = reinterpret_cast<const uint4*>((pred ? a : b) + (long)id * R);
+  reinterpret_cast<uint4*>(packed + row * R)[lane] = src[lane];
+}
+
+template<bool Packed>
+__device__ __forceinline__ void selector_scores(const B* hp, long hps, const B* A, const B* Bt, const int* cand,
+                                               const float* unary, const unsigned* ids, float* scores) {
   const int e = blockIdx.x, p = blockIdx.y, c = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const long pred = e == 0 ? (long)ids[0] : (long)cand[(e - 1) * TOPK + p];
-  const long cid = cand[e * TOPK + c];
+  const int prev = (e - 1) * TOPK + p;
+  const long pred = Packed ? (e == 0 ? 0 : 1 + prev) : (e == 0 ? (long)ids[0] : (long)cand[prev]);
+  const long cid = Packed ? e * TOPK + c : cand[e * TOPK + c];
   float s = 0.f;
 #pragma unroll
   for (int j = 0; j < R / 32; ++j) {
@@ -273,6 +291,17 @@ extern "C" __global__ void df_select(const B* hp, long hps, const B* A, const B*
     const float x = unary[e * TOPK + c] + s;
     scores[(e * TOPK + p) * TOPK + c] = CAP * tanhf(x / CAP);
   }
+}
+
+extern "C" __global__ void df_select(const B* hp, long hps, const B* A, const B* Bt, const int* cand, const float* unary,
+                                     const unsigned* ids, float* scores) {
+  PDL();
+  selector_scores<false>(hp, hps, A, Bt, cand, unary, ids, scores);
+}
+
+extern "C" __global__ void df_select_packed(const B* hp, long hps, const B* packed, const float* unary, float* scores) {
+  PDL();
+  selector_scores<true>(hp, hps, packed, packed + SELECT_PRED_ROWS * R, nullptr, unary, nullptr, scores);
 }
 
 __device__ __forceinline__ uint64_t df_mix(uint64_t a, uint64_t b) {

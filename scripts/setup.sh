@@ -19,7 +19,13 @@ echo "== Python environment ($WS/.venv)"
 if [ ! -f "$DSPARK_READOUT_FOLDED" ]; then
   echo "== DSpark folded readout (CPU, a few minutes; needs torch for one matmul)"
   "$WS/.venv/bin/python" -m pip install --quiet -r "$WS/tools/requirements.txt"
+  mkdir -p "$WS/.cache/dspark-readout" "$(dirname "$DSPARK_READOUT_FOLDED")"
   "$WS/.venv/bin/python" "$WS/tools/fold_readout.py" --snapshot "$INKLING_SNAPSHOT" --out "$DSPARK_READOUT_FOLDED" --threads 8 | tee "$WS/.cache/dspark-readout/fold.log"
   sed -n 's/.*sha256=\([0-9a-f]\{64\}\).*/\1/p' "$WS/.cache/dspark-readout/fold.log" > "$DSPARK_READOUT_FOLDED.sha256"
+  if [ ! -s "$DSPARK_READOUT_FOLDED.sha256" ]; then
+    rm -f "$DSPARK_READOUT_FOLDED.sha256"
+    echo "fold_readout.py printed no sha256=<64 hex> line (see $WS/.cache/dspark-readout/fold.log); folded readout is not usable" >&2
+    exit 1
+  fi
 fi
 echo "ready: bash chat/cli.sh    or    bash chat/run.sh"

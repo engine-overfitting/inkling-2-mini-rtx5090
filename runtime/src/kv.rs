@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(crate) mod image;
+#[path = "joint_kv_store.rs"]
+pub(crate) mod joint_kv_store;
 
 // ------------------------------------------------------------------------------------------------
 // configuration
@@ -54,6 +56,8 @@ pub enum ExtentFormat {
     Fp8KNv4V,
     /// Task fp8k-1m: stream 0 stores FP8 K + NVFP4 V; streams 1..7 store NVFP4 K + NVFP4 V = 37.75 MiB/extent.
     Fp8KS0,
+    /// Lossless, variable-length encoding of a full original-FP8 extent.
+    JointFp8,
 }
 impl From<Dtype> for ExtentFormat {
     fn from(dtype: Dtype) -> Self {
@@ -68,14 +72,17 @@ impl PartialEq<ExtentFormat> for Dtype {
 }
 impl ExtentFormat {
     pub fn code(self) -> u8 {
-        match self { Self::Fp8 => 0, Self::Bf16 => 1, Self::Nvfp4 => 2, Self::Fp8KNv4V => 3, Self::Fp8KS0 => 4 }
+        match self { Self::Fp8 => 0, Self::Bf16 => 1, Self::Nvfp4 => 2, Self::Fp8KNv4V => 3, Self::Fp8KS0 => 4, Self::JointFp8 => 0x4a }
     }
     pub fn is_packed(self) -> bool {
+        matches!(self, Self::Nvfp4 | Self::Fp8KNv4V | Self::Fp8KS0 | Self::JointFp8)
+    }
+    pub(crate) fn is_lossy(self) -> bool {
         matches!(self, Self::Nvfp4 | Self::Fp8KNv4V | Self::Fp8KS0)
     }
     pub fn row_bytes(self, elements: u64) -> u64 {
         match self {
-            Self::Fp8 => elements,
+            Self::Fp8 | Self::JointFp8 => elements,
             Self::Bf16 => elements * 2,
             Self::Nvfp4 | Self::Fp8KNv4V | Self::Fp8KS0 => {
                 assert!(elements > 0 && elements % 16 == 0, "NVFP4 rows require complete channel groups of 16");
@@ -189,7 +196,7 @@ impl FarKvPolicy {
     pub fn with_near_extents_and_format(cfg: &KvConfig, near_extents: u32, format: ExtentFormat) -> Result<Self, String> {
         cfg.validate()?;
         if near_extents == 0 { return Err("far NVFP4 needs at least one near FP8 extent".into()); }
-        if !format.is_packed() { return Err("far policy format must be a packed format".into()); }
+        if !format.is_lossy() { return Err("far policy format must be a packed format".into()); }
         if cfg.e != 4096 || cfg.kinds.len() != 1 {
             return Err("far NVFP4 requires the target-only 4096-row layout".into());
         }
@@ -344,6 +351,7 @@ impl Extent {
     }
     pub fn total_bytes(&self) -> u64 {
         match self.dtype {
+            ExtentFormat::JointFp8 => self.units.bytes,
             ExtentFormat::Fp8KNv4V => self.streams as u64 * self.e * (1024 + 576),
             ExtentFormat::Fp8KS0 => self.e * (1024 + 576) + self.streams.saturating_sub(1) as u64 * 2 * self.e * 576,
             _ => self.streams as u64 * 2 * self.plane_bytes(),
@@ -351,6 +359,7 @@ impl Extent {
     }
     /// Arena offset of row `row` of stream `s`, plane `kv` (0 = K, 1 = V).
     pub fn row_off(&self, s: u32, kv: u32, row: u64) -> u64 {
+        assert_ne!(self.dtype, ExtentFormat::JointFp8, "joint FP8 rows need the lossless decoder");
         self.units.offset + (2 * s as u64 + kv as u64) * self.plane_bytes() + row * self.row_bytes
     }
     pub fn others_claim(&self, holder: u64) -> u64 {
@@ -403,7 +412,9 @@ impl ExtentReader {
         Loc::dev(self.held.ext.units.offset)
     }
     pub fn bytes(&self) -> u64 {
-        self.held.ext.streams as u64 * 2 * self.held.ext.plane_bytes()
+        let ext = &self.held.ext;
+        if ext.dtype == ExtentFormat::JointFp8 { ext.units.bytes }
+        else { ext.streams as u64 * 2 * ext.plane_bytes() }
     }
     pub fn id(&self) -> u64 {
         self.held.ext.id
@@ -647,6 +658,8 @@ pub struct KvManager<M: Mem> {
     far_cursor: usize,
     far_rows: u64,
     pending_far_seal: Option<FarSeal>,
+    joint_pending: Option<joint_kv_store::PendingMove>,
+    joint_fallback: std::collections::BTreeSet<u64>,
     keep_fp8_extents: Vec<usize>,
 }
 
@@ -673,7 +686,7 @@ impl<M: Mem> KvManager<M> {
             kinds.push(KindState { spec: spec.clone(), table_off, log: Vec::with_capacity(cfg.max_extents() as usize), rings });
         }
         let mut m = KvManager { cfg, mem, elastic, host_pool, kinds, n: 0, epoch: 0, holder: next_id(), plan: None, counters: Counters::default(), failed_snapshot_backing: None,
-            far_policy: None, far_cursor: 0, far_rows: 0, pending_far_seal: None, keep_fp8_extents: parse_keep_fp8_extents() };
+            far_policy: None, far_cursor: 0, far_rows: 0, pending_far_seal: None, joint_pending: None, joint_fallback: Default::default(), keep_fp8_extents: parse_keep_fp8_extents() };
         m.reset()?;
         Ok(m)
     }
@@ -683,6 +696,7 @@ impl<M: Mem> KvManager<M> {
         if self.far_seal_pending() { return Err("far extent seal is pending; drain and cancel first".into()); }
         let epoch = self.epoch.checked_add(1).ok_or("state epoch exhausted")?;
         self.plan = None;
+        self.joint_fallback.clear();
         self.n = 0;
         self.epoch = epoch;
         for k in 0..self.kinds.len() {
@@ -700,6 +714,13 @@ impl<M: Mem> KvManager<M> {
     }
 
     // ---------------------------------------------------------------- addressing (kernel view)
+
+    #[cfg(feature = "joint-fp8")]
+    pub(crate) fn joint_has_encodable(&self, eligible: usize) -> bool {
+        self.kinds[0].log.iter().take(eligible).any(|h| h.ext.dtype == ExtentFormat::Fp8
+            && Arc::strong_count(&h.ext) == 1 && Arc::weak_count(&h.ext) == 0
+            && !self.joint_fallback.contains(&h.ext.id))
+    }
 
     pub fn global_spec(&self, k: usize) -> &GlobalSpec {
         self.kinds[k].spec.global.as_ref().expect("kind has no global log")
@@ -735,6 +756,10 @@ impl<M: Mem> KvManager<M> {
     /// Serialize a candidate descriptor before changing any resident handle.
     /// On a backend write error both old and new allocations stay quarantined.
     fn write_table_replacing(&mut self, k: usize, replacement: Option<(usize, &Extent)>) -> Result<(), String> {
+        self.write_table_with_entry(k, replacement.map(|(index, ext)| (index, ext.units.offset, ext.dtype)))
+    }
+
+    fn write_table_with_entry(&mut self, k: usize, replacement: Option<(usize, u64, ExtentFormat)>) -> Result<(), String> {
         let kind = &self.kinds[k];
         let maxe = self.cfg.max_extents() as usize;
         let mut t = vec![0u8; self.cfg.table_bytes(k) as usize];
@@ -751,9 +776,10 @@ impl<M: Mem> KvManager<M> {
             o += 16;
         }
         for (i, h) in kind.log.iter().enumerate() {
-            let ext = replacement.filter(|(index, _)| *index == i).map(|(_, ext)| ext).unwrap_or(&h.ext);
-            t[o + 8 * i..o + 8 * i + 8].copy_from_slice(&(self.mem.dev_base() + ext.units.offset).to_le_bytes());
-            t[o + 8 * maxe + i] = ext.dtype.code();
+            let (_, offset, format) = replacement.filter(|&(index, _, _)| index == i)
+                .unwrap_or((i, h.ext.units.offset, h.ext.dtype));
+            t[o + 8 * i..o + 8 * i + 8].copy_from_slice(&(self.mem.dev_base() + offset).to_le_bytes());
+            t[o + 8 * maxe + i] = format.code();
         }
         let loc = Loc::dev(kind.table_off);
         self.mem.write(loc, &t)
@@ -763,6 +789,9 @@ impl<M: Mem> KvManager<M> {
 
     fn open_extent(&mut self, k: usize, dtype: impl Into<ExtentFormat>, supersedes: Option<u64>, policy: &mut dyn EvictionPolicy) -> Result<(Arc<Extent>, BoundaryMove), String> {
         let dtype = dtype.into();
+        if dtype == ExtentFormat::JointFp8 {
+            return Err("joint FP8 needs an encoded allocation size".into());
+        }
         if dtype.is_packed() && (self.far_policy.is_none() || k != 0) {
             return Err("packed extents require the explicit target far-NVFP4 policy".into());
         }
@@ -840,6 +869,9 @@ impl<M: Mem> KvManager<M> {
         self.enable_far_policy(policy)
     }
     pub fn enable_far_policy(&mut self, policy: FarKvPolicy) -> Result<(), String> {
+        self.bind_far_policy(policy, policy.kv_unit())
+    }
+    pub(crate) fn bind_far_policy(&mut self, policy: FarKvPolicy, unit: u64) -> Result<(), String> {
         if self.far_policy.is_some_and(|current| current != policy) {
             return Err("far NVFP4 window is part of the session computation identity".into());
         }
@@ -848,8 +880,8 @@ impl<M: Mem> KvManager<M> {
         {
             return Err("far NVFP4 must be enabled before allocating session extents".into());
         }
-        if self.elastic.kv_unit() != policy.kv_unit() {
-            return Err(format!("far KV policy requires a {} MiB arena KV quantum", policy.kv_unit() / crate::arena::MIB));
+        if self.elastic.kv_unit() != unit {
+            return Err(format!("far KV policy requires a {} MiB arena KV quantum", unit / crate::arena::MIB));
         }
         self.far_policy = Some(policy);
         self.reset_far_seal_cursor();
@@ -871,7 +903,7 @@ impl<M: Mem> KvManager<M> {
         Ok(policy)
     }
     pub fn far_policy(&self) -> Option<FarKvPolicy> { self.far_policy }
-    pub fn far_seal_pending(&self) -> bool { self.pending_far_seal.is_some() }
+    pub fn far_seal_pending(&self) -> bool { self.pending_far_seal.is_some() || self.joint_pending.is_some() }
     pub fn far_rows(&self) -> u64 { self.far_rows }
     pub fn near_rows(&self) -> u64 { self.n.saturating_sub(self.far_rows) }
 
@@ -880,7 +912,7 @@ impl<M: Mem> KvManager<M> {
     pub fn reset_far_seal_cursor(&mut self) {
         self.far_cursor = 0;
         self.far_rows = self.kinds.first().map(|k| k.log.iter().enumerate()
-            .filter(|(_, h)| h.ext.dtype.is_packed())
+            .filter(|(_, h)| h.ext.dtype.is_lossy())
             .map(|(i, _)| self.n.saturating_sub(i as u64 * self.cfg.e).min(self.cfg.e)).sum()).unwrap_or(0);
     }
 
@@ -1054,6 +1086,10 @@ impl<M: Mem> KvManager<M> {
             let new = Arc::new(Extent { id: next_id(), supersedes: Some(old.id), kind: old.kind, dtype: old.dtype, streams: old.streams,
                 e: old.e, row_bytes: old.row_bytes, units: u, state: Mutex::new(state), claims: Mutex::new(Vec::new()) });
             self.write_table_replacing(0, Some((i, &new)))?;
+            // task joint-kv-default: a relocated extent keeps its raw-fallback marking (a pressured image mount
+            // without a sidecar pins its imported extents raw; settle's compaction must not undo that and leave a
+            // synchronous bulk seal for the first reply).
+            if self.joint_fallback.remove(&old.id) { self.joint_fallback.insert(new.id); }
             self.kinds[0].log[i] = Held::new(new, self.holder, claim);
             drop(old); // frees the old run, including the units the new run overlaps
             if target + nu > of { self.elastic.remark_kv_used(of, target + nu - of); }
@@ -1258,7 +1294,7 @@ impl<M: Mem> KvManager<M> {
                 // Only inspect extents being removed. Speculative rollback must
                 // not introduce a fresh whole-log policy scan on every step.
                 let removed = self.kinds[k].log.iter().skip(keep)
-                    .filter(|h| h.ext.dtype.is_packed()).count() as u64 * e;
+                    .filter(|h| h.ext.dtype.is_lossy()).count() as u64 * e;
                 self.far_rows = self.far_rows.saturating_sub(removed);
                 self.far_cursor = self.far_cursor.min(keep);
             }

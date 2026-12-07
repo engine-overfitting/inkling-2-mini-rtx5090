@@ -43,6 +43,24 @@ fn main() {
         .status()
         .expect("nvcc");
     assert!(st.success(), "nvcc failed (multirow scan kernels)");
+    if std::env::var_os("CARGO_FEATURE_JOINT_FP8").is_some() {
+        let joint = manifest.join("kernels/ext/exact_projections/joint_kv");
+        for file in ["reader.cuh", "build_reader.py", "verify_shapes/build.py"] {
+            println!("cargo:rerun-if-changed={}", joint.join(file).display());
+        }
+        let status = Command::new("python3")
+            .arg(joint.join("verify_shapes/build.py"))
+            .arg("--out").arg(&out)
+            .status().expect("joint FP8 build requires python3");
+        assert!(status.success(), "joint FP8 cubin build failed");
+    }
+    if std::env::var_os("CARGO_FEATURE_JOINT_FP8_PREFILL").is_some() {
+        let wide = manifest.join("kernels/ext/exact_projections/joint_kv/wide_prefill");
+        for file in ["build.py", "read.cuh"] { println!("cargo:rerun-if-changed={}", wide.join(file).display()); }
+        let status = Command::new("python3").arg(wide.join("build.py"))
+            .arg("--out").arg(&out).status().expect("joint FP8 prefill build requires python3");
+        assert!(status.success(), "joint FP8 prefill cubin build failed");
+    }
     let seal = manifest.join("kernels/ext/far_nvfp4_runtime/seal_extent.cu");
     println!("cargo:rerun-if-changed={}", seal.display());
     let st = Command::new(format!("{cuda}/bin/nvcc"))

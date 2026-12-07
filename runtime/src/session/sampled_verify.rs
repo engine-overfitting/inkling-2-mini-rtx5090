@@ -9,6 +9,10 @@ use super::{mix, Session, VerifiedBlock, VerifyChoice, VerifyKind, MAX_DRAFTS};
 use crate::fwd::{DSparkFeatureRows, Engine, VOCAB};
 use std::fmt;
 
+#[cfg(feature = "placement-bench")]
+#[path = "verify_window.rs"]
+mod verify_window;
+
 // Disjoint random domains; no mutable proposal-round/draw counters. Keys include the
 // absolute predicted-token position, not its index in a variable-width verification call.
 const PROPOSE: u64 = 0x6472_6166_742d_7431;
@@ -176,6 +180,10 @@ impl Session {
         if draft.len() > MAX_DRAFTS || draft.iter().any(|&id| id as usize >= VOCAB) {
             return Err(ProbabilityError::Shape.to_string());
         }
+        #[cfg(feature = "placement-bench")]
+        let _window = verify_window::Window::begin(eng.kv.n, draft.len() + 1);
+        #[cfg(feature = "placement-bench")]
+        eng.arm_route_traffic();
         let parity = std::env::var_os("INKLING_DSPARK_PARITY").is_some_and(|v| v == "1");
         // Default: the decision is fused into the verify forward (INKLING_DSPARK_FUSE=0: separate launch + sync).
         let fused = !std::env::var_os("INKLING_DSPARK_FUSE").is_some_and(|v| v == "0");
@@ -193,6 +201,20 @@ impl Session {
                 DECIDE_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 if d.status != 0 { return Err(format!("device verification: {}", d.status_text())); }
                 let choice = VerifyChoice { accepted: d.accepted, len: d.len, tokens: d.tokens };
+                #[cfg(feature = "placement-bench")]
+                {
+                    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *TRACE.get_or_init(|| std::env::var("INKLING_TARGET_LOGIT_DIGEST").is_ok_and(|s| s == "1")) {
+                        let rows = candidates.len()+1;
+                        let logits = engine.logits_host(rows)?;
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(logits.as_ptr().cast::<u8>(), std::mem::size_of_val(logits.as_slice()))
+                        };
+                        let digest = crate::session_image::hash_parts(&[bytes])?;
+                        eprintln!("TARGET_DIGEST pos={first_position} rows={rows} sha256={} accepted={} emitted={:?}",
+                                  crate::session_image::hex(&digest), choice.accepted, &choice.tokens[..choice.len]);
+                    }
+                }
                 if parity {
                     let target = engine.logits_host(candidates.len() + 1)?;
                     let mut q = vec![0u8; candidates.len() * VOCAB * 4];

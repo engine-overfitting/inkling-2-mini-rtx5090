@@ -49,8 +49,66 @@ use crate::model::{ExpertGeometry, N_EXPERTS, N_LAYERS};
 use std::ffi::c_void;
 
 const KEYS: usize = N_EXPERTS * N_LAYERS;
+
+/// Existing static placement leases the lowest available one-unit addresses, then binds all
+/// two-unit experts first. Holes between leases cannot hold a two-unit expert. Testing each
+/// cold prefix also covers nonmonotone changes in pair capacity when the leased prefix shrinks.
+fn static_prefix_for_slots(slots: &[u32], costs: &[usize], min_cold: usize) -> usize {
+    let mut pairs_by_prefix = Vec::with_capacity(slots.len()+1);
+    let mut pairs = 0;
+    let mut unmatched: Option<u32> = None;
+    pairs_by_prefix.push(pairs);
+    for &slot in slots {
+        if unmatched.and_then(|last| last.checked_add(1)) == Some(slot) {
+            pairs += 1;
+            unmatched = None;
+        } else {
+            unmatched = Some(slot);
+        }
+        pairs_by_prefix.push(pairs);
+    }
+    let mut units: usize = costs[min_cold..].iter().sum();
+    let mut doubles = costs[min_cold..].iter().filter(|&&c| c == 2).count();
+    for (i,&cost) in costs.iter().enumerate().skip(min_cold) {
+        if pairs_by_prefix.get(units).is_some_and(|&capacity| capacity >= doubles) { return i; }
+        units -= cost;
+        doubles -= usize::from(cost == 2);
+    }
+    costs.len()
+}
+
+#[cfg(test)]
+#[test]
+fn static_cold_forecast_matches_physical_first_fit_with_holes() {
+    for mask in 0..32 {
+        let slots: Vec<u32> = (0..5).filter(|i| (1 << i) & mask != 0).collect();
+        for widths in 0..8 {
+            let costs: Vec<usize> = (0..3).map(|i| 1 + ((widths >> i) & 1)).collect();
+            for start in 0..=3 {
+                let expected = (start..=3).find(|&k| {
+                    let units = costs[k..].iter().sum::<usize>();
+                    if units > slots.len() { return false; }
+                    let leases = slots[..units].iter().map(|&unit| Some(SlotId { unit, units:1 })).collect();
+                    let mut policy = Policy::new([1;N_LAYERS], leases);
+                    for &width in &[2,1] {
+                        for (expert,&cost) in costs[k..].iter().enumerate() {
+                            if cost != width { continue; }
+                            let Some(run) = policy.run(cost,None) else { return false };
+                            for &i in &run[..cost] { policy.occupied[i] = Some(expert); }
+                        }
+                    }
+                    true
+                }).unwrap();
+                assert_eq!(static_prefix_for_slots(&slots,&costs,start),expected, "{slots:?} {costs:?}");
+            }
+        }
+    }
+}
 const POOL_OWNER: Owner = 0x8000_0000;
 const POISON: u8 = 0xa5;
+#[cfg(feature = "placement-bench")]
+#[path = "placement_bench_residency.rs"]
+pub(crate) mod placement_bench;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidencyMode {
@@ -89,6 +147,9 @@ struct Cached {
     stamp: u64,
     valid: bool,
 }
+
+/// Minimal undo record for an alias exchange. Slot ownership in Elastic stays fixed.
+struct AliasChange { promoted: usize, victim: Option<(usize, Cached)> }
 
 struct Plan {
     unique: [usize; N_EXPERTS],
@@ -157,6 +218,45 @@ impl Policy {
                 self.occupied[i] = None;
             }
         }
+    }
+    /// Reserve each promotion's matching slot and submit its copy. On error a prefix may be in
+    /// flight. The owner keeps readiness closed until all slots are recovered or published.
+    fn stage_swaps(&mut self, promote: &[usize], demote: &[Option<usize>], changes: &mut Vec<AliasChange>,
+                   mut submit: impl FnMut(usize, SlotId) -> Result<u64, String>) -> Result<(usize, u64), String> {
+        let mut n = 0;
+        let mut bytes = 0;
+        for (&p, &victim) in promote.iter().zip(demote) {
+            if self.entries[p].is_some() { continue; }
+            let units = self.costs[p / N_EXPERTS];
+            let (leases, previous) = if let Some(d) = victim {
+                let c = self.entries[d].ok_or("alias swap victim is not resident")?;
+                if c.units != units { return Err("alias swap slot units differ".into()); }
+                self.remove(d);
+                (c.leases, Some((d, c)))
+            } else {
+                let Some(free) = self.run(units, None) else { continue };
+                (free, None)
+            };
+            changes.push(AliasChange { promoted: p, victim: previous });
+            for &i in &leases[..units] { self.occupied[i] = Some(p); }
+            self.entries[p] = Some(Cached { leases, units, stamp: 1, valid: true });
+            bytes += submit(p, self.leases[leases[0]].unwrap())?;
+            n += 1;
+        }
+        Ok((n, bytes))
+    }
+    fn undo_swaps(&mut self, changes: &[AliasChange],
+                  mut restore: impl FnMut(usize, SlotId) -> Result<(), String>) -> Result<(), String> {
+        for change in changes.iter().rev() {
+            self.remove(change.promoted);
+            if let Some((key, old)) = change.victim {
+                let slot = self.leases[old.leases[0]].ok_or("alias rollback lost a slot lease")?;
+                restore(key, slot)?;
+                for &i in &old.leases[..old.units] { self.occupied[i] = Some(key); }
+                self.entries[key] = Some(old);
+            }
+        }
+        Ok(())
     }
     fn run(&self, units: usize, protected: Option<&[bool; KEYS]>) -> Option<[usize; 2]> {
         for (p, &a) in self.order.iter().enumerate() {
@@ -321,12 +421,48 @@ fn check(code: i32, call: &'static str) -> Result<(), String> {
         Err(cuda::CuError { code, call }.to_string())
     }
 }
-struct Mapped {
+pub(crate) struct Mapped {
     host: *mut u8,
     alias: u64,
     bytes: usize,
 }
 impl Mapped {
+    /// An immutable file section directly addressable by the GPU. Initialization completes
+    /// before the pointer is published; Drop drains the CUDA context before freeing its backing.
+    #[cfg(feature = "dspark")]
+    pub(crate) fn from_file(file: &std::fs::File, offset: u64, bytes: usize) -> Result<Self, String> {
+        use std::os::unix::fs::FileExt;
+        let mapped = Self::new(bytes)?;
+        // FileExt accepts initialized memory. No pageable copy of either codebook is needed.
+        let dst = unsafe {
+            std::ptr::write_bytes(mapped.host, 0, bytes);
+            std::slice::from_raw_parts_mut(mapped.host, bytes)
+        };
+        file.read_exact_at(dst, offset).map_err(|err| format!("read mapped weight at {offset}: {err}"))?;
+        Ok(mapped)
+    }
+
+    #[cfg(any(feature = "dspark", feature = "joint-fp8"))]
+    pub(crate) fn device_ptr(&self) -> u64 { self.alias }
+
+    #[cfg(feature = "dspark")]
+    pub(crate) fn len(&self) -> usize { self.bytes }
+
+    #[cfg(feature = "joint-fp8")]
+    pub(crate) fn from_bytes(data: &[u8]) -> Result<Self, String> {
+        let mut mapped = Self::new(data.len())?;
+        mapped.replace(data)?;
+        Ok(mapped)
+    }
+
+    /// Caller must have synchronized previous GPU readers before replacing a published table.
+    #[cfg(feature = "joint-fp8")]
+    pub(crate) fn replace(&mut self, data: &[u8]) -> Result<(), String> {
+        if data.len() != self.bytes { return Err("mapped buffer size changed".into()); }
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.host, data.len()); }
+        Ok(())
+    }
+
     fn new(bytes: usize) -> Result<Self, String> {
         if bytes == 0 {
             return Err("empty mapped allocation".into());
@@ -515,9 +651,17 @@ fn items(g: &ExpertGeometry, base: *mut u8, stride: u64) -> Result<Vec<CopyItem>
     Ok(out)
 }
 
+#[cfg(feature = "placement-bench")]
+#[path = "alias_swap_trace.rs"]
+mod alias_swap_trace;
+
 pub(crate) struct ResidencyManager {
     backing: Vec<Backing>,
     copy: Stream,
+    pending_alias_swap: bool,
+    alias_changes: Vec<AliasChange>,
+    #[cfg(feature = "placement-bench")]
+    swap_trace: Option<alias_swap_trace::Trace>,
     cfg: ResidencyConfig,
     policy: Policy,
     unit: u64,
@@ -629,6 +773,10 @@ impl ResidencyManager {
         Ok(Self {
             backing,
             copy: Stream::new().map_err(|e| e.to_string())?,
+            pending_alias_swap: false,
+            alias_changes: Vec::new(),
+            #[cfg(feature = "placement-bench")]
+            swap_trace: alias_swap_trace::Trace::configured()?,
             cfg,
             policy: Policy::new(costs, vec![]),
             unit,
@@ -792,6 +940,16 @@ impl ResidencyManager {
         self.reserve_pool(rt, bytes);
         self.validate_and_enable(rt)
     }
+    /// Decide the entire static placement without publishing pointers or copying any weights.
+    pub(crate) fn static_cold_prefix(&self, rt: &Runtime, limit: u64, order: &[usize], min_cold: usize) -> Result<usize,String> {
+        self.require_ready()?;
+        let leases = self.policy.leases.iter().enumerate()
+            .filter_map(|(i,id)| id.map(|id|(id,POOL_OWNER+i as Owner)));
+        let slots = rt.elastic.slots_after_release(limit,leases)?;
+        let costs: Vec<_> = order.iter().map(|&k| self.policy.costs[k/N_EXPERTS]).collect();
+        Ok(static_prefix_for_slots(&slots,&costs,min_cold))
+    }
+
     /// Idle only. Pin all non-cold experts in GPU elastic slots and point cold experts to zero-copy
     /// mapped host aliases under AliasOnly mode (preserving CUDA graph capture and zero prepare sync).
     /// Returns (resident_experts, reserved_slot_bytes).
@@ -869,54 +1027,115 @@ impl ResidencyManager {
         self.validate_and_enable(rt)?;
         Ok((resident, reserved))
     }
-    /// Task exact-kv-adaptive-alias. Idle only, AliasOnly with a static placement. For each i, make `promote[i]` resident:
-    /// in the slot of `demote[i]` (same slot units; that expert becomes an exact host alias) or, for None, in a spare
-    /// pool lease. One H2D copy per promotion, nothing else is copied. Returns (swaps, bytes copied).
+    /// Blocking form for target-only calls. The staged form below lets a learned drafter use its own
+    /// stream and weights while the pinned expert bytes are copied.
     pub(crate) fn alias_swap(&mut self, rt: &Runtime, promote: &[usize], demote: &[Option<usize>]) -> Result<(usize, u64), String> {
-        self.require_ready()?;
-        if self.cfg.mode != ResidencyMode::AliasOnly || promote.len() != demote.len() {
-            return Err("alias_swap needs AliasOnly and paired lists".into());
-        }
-        let r = self.alias_swap_inner(rt, promote, demote);
-        if let Err(e) = r {
-            let rec = self.recover_aliases(rt).and_then(|_| self.validate_and_enable(rt));
-            return Err(format!("{e}; exact alias fallback restored={rec:?}"));
-        }
-        r
+        let result = self.begin_alias_swap(rt, promote, demote)?;
+        self.finish_alias_swap(rt)?;
+        Ok(result)
     }
-    fn alias_swap_inner(&mut self, rt: &Runtime, promote: &[usize], demote: &[Option<usize>]) -> Result<(usize, u64), String> {
-        rt.ctx.synchronize().map_err(|e| e.to_string())?;
-        let (mut n, mut bytes) = (0usize, 0u64);
-        let mut layers = [false; N_LAYERS];
-        for (&p, &d) in promote.iter().zip(demote) {
-            let units = self.policy.costs[p / N_EXPERTS];
-            if self.policy.entries[p].is_some() { continue; }
-            let leases = match d {
-                Some(d) => {
-                    let c = self.policy.entries[d].ok_or("alias_swap: demoted expert is not resident")?;
-                    if c.units != units { return Err("alias_swap: slot units differ".into()); }
-                    self.policy.remove(d);
-                    layers[d / N_EXPERTS] = true;
-                    c.leases
-                }
-                None => match self.policy.run(units, None) { Some(l) => l, None => continue },
-            };
-            for &i in &leases[..units] { self.policy.occupied[i] = Some(p); }
-            self.policy.entries[p] = Some(Cached { leases, units, stamp: 1, valid: true });
-            let b = &self.backing[p / N_EXPERTS];
-            let dst = rt.slot_ptr(self.policy.leases[leases[0]].unwrap());
-            unsafe { cuda::memcpy_htod_async(dst, b.buf.host.add((p % N_EXPERTS) * b.stride as usize), b.geometry.bytes as usize, &self.copy) }
-                .map_err(|e| e.to_string())?;
-            layers[p / N_EXPERTS] = true;
-            n += 1;
-            bytes += b.geometry.bytes;
+    /// The last target must be finished before its old slots can be reused. Once DMA begins, the
+    /// manager is unready: target execution, graph replay and pool changes cannot use its tables.
+    pub(crate) fn begin_alias_swap(&mut self, rt: &Runtime, promote: &[usize], demote: &[Option<usize>]) -> Result<(usize, u64), String> {
+        self.require_ready()?;
+        if self.cfg.mode != ResidencyMode::AliasOnly || promote.len() != demote.len()
+            || promote.iter().chain(demote.iter().flatten()).any(|&k| k >= KEYS) {
+            return Err("alias swap requires AliasOnly and paired, valid expert keys".into());
         }
-        self.copy.synchronize().map_err(|e| e.to_string())?;
-        self.readiness.invalidate_tables();
-        for l in 0..N_LAYERS { if layers[l] { self.publish_layer(rt, l, false)?; } }
-        self.readiness.tables_published();
+        if promote.is_empty() { return Ok((0, 0)); }
         rt.ctx.synchronize().map_err(|e| e.to_string())?;
-        Ok((n, bytes))
+        #[cfg(feature = "placement-bench")]
+        if let Some(trace) = &self.swap_trace { trace.before(&self.copy)?; }
+        self.readiness.invalidate_tables();
+        self.pending_alias_swap = true;
+        let backing = &self.backing;
+        let copy = &self.copy;
+        self.alias_changes.clear();
+        let result = self.policy.stage_swaps(promote, demote, &mut self.alias_changes, |key, slot| {
+            let b = &backing[key / N_EXPERTS];
+            let src = unsafe { b.buf.host.add((key % N_EXPERTS) * b.stride as usize) };
+            unsafe { cuda::memcpy_htod_async(rt.slot_ptr(slot), src, b.geometry.bytes as usize, copy) }
+                .map_err(|e| e.to_string())?;
+            Ok(b.geometry.bytes)
+        });
+        match result {
+            Ok((0, 0)) => {
+                self.pending_alias_swap = false;
+                self.readiness.tables_published();
+                Ok((0, 0))
+            }
+            Ok(copied) => {
+                #[cfg(feature = "placement-bench")]
+                if let Some(trace) = &self.swap_trace {
+                    if let Err(e) = trace.submitted(&self.copy,copied.1) { return Err(self.recover_failed_swap(rt,e)); }
+                }
+                Ok(copied)
+            }
+            Err(e) => Err(self.recover_failed_swap(rt, e)),
+        }
+    }
+    #[cfg(feature = "placement-bench")]
+    pub(crate) fn mark_alias_draft(&self, stream:&Stream, start:bool) -> Result<(),String> {
+        if self.pending_alias_swap {
+            if let Some(trace)=&self.swap_trace { trace.mark_draft(stream,start)?; }
+        }
+        Ok(())
+    }
+    /// Called on proposal success or failure, before any target/checkpoint. Publish both sides of
+    /// every exchange together with one contiguous H2D write, only after every payload arrived.
+    pub(crate) fn finish_alias_swap(&mut self, rt: &Runtime) -> Result<(), String> {
+        if !self.pending_alias_swap { return self.require_ready(); }
+        if let Err(e) = self.publish_swaps(rt, true) { return Err(self.recover_failed_swap(rt, e)); }
+        self.pending_alias_swap = false;
+        self.alias_changes.clear();
+        self.readiness.tables_published();
+        Ok(())
+    }
+    fn publish_swaps(&self, rt: &Runtime, _trace: bool) -> Result<(), String> {
+        let mut table = vec![0u8; KEYS * 8];
+        for (k, word) in table.chunks_exact_mut(8).enumerate() {
+            let ptr = self.cached_ptr(rt, k).unwrap_or_else(|| self.alias(k));
+            word.copy_from_slice(&ptr.to_le_bytes());
+        }
+        #[cfg(feature = "placement-bench")]
+        let timer = (_trace && self.swap_trace.is_some()).then(std::time::Instant::now);
+        self.copy.synchronize().map_err(|e| e.to_string())?;
+        #[cfg(feature = "placement-bench")]
+        let wait = timer.map(|t| t.elapsed().as_secs_f64()*1e3);
+        cuda::memcpy_htod(rt.region_ptr(SLOT_TABLES), &table).map_err(|e| e.to_string())?;
+        rt.ctx.synchronize().map_err(|e| e.to_string())?;
+        #[cfg(feature = "placement-bench")]
+        if let (Some(t),Some(wait),Some(trace))=(timer,wait,&self.swap_trace) {
+            trace.report(wait,t.elapsed().as_secs_f64()*1e3)?;
+        }
+        Ok(())
+    }
+    fn recover_failed_swap(&mut self, rt: &Runtime, error: String) -> String {
+        // A successfully submitted prefix may already have overwritten victims. Drain it before
+        // reloading their original bytes in reverse exchange order and republishing the old table.
+        let rollback = (|| -> Result<(), String> {
+            self.copy.synchronize().map_err(|e| e.to_string())?;
+            let (backing, copy) = (&self.backing, &self.copy);
+            self.policy.undo_swaps(&self.alias_changes, |key, slot| {
+                let b = &backing[key / N_EXPERTS];
+                let src = unsafe { b.buf.host.add((key % N_EXPERTS) * b.stride as usize) };
+                unsafe { cuda::memcpy_htod_async(rt.slot_ptr(slot), src, b.geometry.bytes as usize, copy) }
+                    .map_err(|e| e.to_string())
+            })?;
+            self.publish_swaps(rt,false)
+        })();
+        self.pending_alias_swap = false;
+        self.alias_changes.clear();
+        match rollback {
+            Ok(()) => {
+                self.readiness.tables_published();
+                format!("{error}; previous expert placement restored")
+            }
+            Err(e) => {
+                let fallback = self.recover_aliases(rt).and_then(|_| self.validate_and_enable(rt));
+                format!("{error}; expert rollback failed: {e}; exact alias fallback restored={fallback:?}")
+            }
+        }
     }
     /// Task exact-kv-adaptive-alias: the cheap make-room event. Idle only, AliasOnly with a populated static placement.
     /// Experts in `cold_mask` become exact host aliases; every other expert stays resident; resident experts in leases
@@ -1469,6 +1688,33 @@ mod tests {
             }
         }
         assert_eq!(claimed, p.occupied);
+    }
+    #[test]
+    fn failed_async_submission_restores_victims_and_spare_ownership() {
+        let mut p = policy(4);
+        step(&mut p, 0, &[1,2]);
+        let original = p.entries;
+        let original_occupants = p.occupied.clone();
+        let mut slot_values = original_occupants.clone();
+        let mut changes = Vec::new();
+        let mut submissions = 0;
+        let error = p.stage_swaps(&[4,5,6], &[Some(1),None,Some(2)], &mut changes, |key,slot| {
+            submissions += 1;
+            // Two submissions reached their slots, the last fails. The driver may also have
+            // accepted a failed request, so rollback restores its victim unconditionally.
+            if submissions == 3 { return Err("injected submission failure".into()); }
+            slot_values[slot.unit as usize] = Some(key);
+            Ok(64)
+        });
+        assert_eq!(error.unwrap_err(), "injected submission failure");
+        assert_eq!(submissions,3);
+        p.undo_swaps(&changes, |key,slot| { slot_values[slot.unit as usize] = Some(key); Ok(()) }).unwrap();
+        assert_eq!(p.entries,original);
+        assert_eq!(p.occupied,original_occupants);
+        for (i, key) in p.occupied.iter().enumerate() {
+            if key.is_some() { assert_eq!(*key,slot_values[i]); }
+        }
+        assert_consistent(&p);
     }
     #[test]
     fn later_current_hit_is_protected_before_first_miss() {

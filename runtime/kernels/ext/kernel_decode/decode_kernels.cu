@@ -586,10 +586,15 @@ EXPERT(k_expert_mxfp8_w2, true, 2, 2)     // K = 1152: 36 steps, 18 per warp
 // kernel that completed before the previous one passed its own griddepcontrol.wait (k_group launched
 // before the quantizer). Dynamic shared memory: expert_smem_bytes(MX, TPB, K).
 // ------------------------------------------------------------------------------------------------
-template <bool MX, int TPB, int KS>
+#ifdef INKLING_BULK_EXPERT_ENTRIES
+template <bool MX, int TPB, int KS, bool HostRows = false, bool CompactTile = false>
+#else
+template <bool MX, int TPB, int KS, bool HostRows = false>
+#endif
 DEV void expert_body_staged(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ ascales, const float* __restrict__ amax_act,
                             int adiv, const int* __restrict__ grp, const uint64_t* __restrict__ slot_table, long w_off, long s_off,
-                            int N, int K, const float* __restrict__ amax_w, float rcp, bf16* __restrict__ out) {
+                            int N, int K, const float* __restrict__ amax_w, float rcp, bf16* __restrict__ out,
+                            uint64_t arena_lo = 0, uint64_t arena_hi = 0) {
   __shared__ float red[TPB][KS > 1 ? KS - 1 : 1][32][4];
   __shared__ __align__(8) uint64_t bar;
   extern __shared__ __align__(128) uint8_t ex_dyn[];
@@ -600,18 +605,50 @@ DEV void expert_body_staged(const uint8_t* __restrict__ codes, const uint8_t* __
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int tl = warp / KS, part = warp % KS;
   constexpr int ROWS = 16 * TPB;
+#ifdef INKLING_BULK_EXPERT_ENTRIES
+  const int RB = MX ? K : K / 2, SB = MX ? K / 32 : K / 16;
+  const int nbase = blockIdx.x * ROWS, n0 = nbase + tl * 16;
+  const uint8_t* slot = reinterpret_cast<const uint8_t*>(slot_table[e]);
+  const bool mapped = HostRows && (slot_table[e] < arena_lo || slot_table[e] >= arena_hi);
+  const bool compact = CompactTile && mapped, host = !CompactTile && mapped;
+  const int RS = compact ? RB : RB + 16;
+  if (host) {
+#else
   const int RB = MX ? K : K / 2, RS = RB + 16, SB = MX ? K / 32 : K / 16;
   const int nbase = blockIdx.x * ROWS, n0 = nbase + tl * 16;
   const uint8_t* slot = reinterpret_cast<const uint8_t*>(slot_table[e]);
+  const bool host = HostRows && (slot_table[e] < arena_lo || slot_table[e] >= arena_hi);
+  if (host) {
+#endif
+    // Four warps load contiguous 16-byte words from the mapped expert. Keep the ordinary
+    // shared row stride and scale plane so the MMA operands and reduction are identical.
+    for (int row = warp; row < ROWS; row += TPB * KS) {
+      const uint4* src = reinterpret_cast<const uint4*>(slot + w_off + (long)(nbase + row) * RB);
+      uint4* dst = reinterpret_cast<uint4*>(ex_dyn + row * RS);
+      for (int word = lane; word < RB / 16; word += 32) dst[word] = src[word];
+    }
+    const uint4* src = reinterpret_cast<const uint4*>(slot + s_off + (long)nbase * SB);
+    uint4* dst = reinterpret_cast<uint4*>(ex_dyn + ROWS * RS);
+    for (int word = threadIdx.x; word < ROWS * SB / 16; word += 32 * TPB * KS) dst[word] = src[word];
+  }
   const unsigned ba = (unsigned)__cvta_generic_to_shared(&bar);
-  if (threadIdx.x == 0) {
+  if (!host && threadIdx.x == 0) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n" ::"r"(ba));
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::);
   }
   __syncthreads();
-  if (warp == 0) {
+  if (!host && warp == 0) {
     if (lane == 0) asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(ba), "r"(ROWS * (RB + SB)));
     __syncwarp();
+#ifdef INKLING_BULK_EXPERT_ENTRIES
+    if (compact) {
+      // Cold weights and scales each occupy one contiguous range for the entire output tile.
+      if (lane == 0)
+        asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n"
+                     :: "r"((unsigned)__cvta_generic_to_shared(ex_dyn)),
+                        "l"(slot + w_off + (long)nbase * RB), "r"(ROWS * RB), "r"(ba) : "memory");
+    } else
+#endif
     for (int r = lane; r < ROWS; r += 32)
       asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n" ::"r"(
                        (unsigned)__cvta_generic_to_shared(ex_dyn + r * RS)),
@@ -627,7 +664,7 @@ DEV void expert_body_staged(const uint8_t* __restrict__ codes, const uint8_t* __
   const int arow = col < 0 ? 0 : col / adiv;
   const uint32_t live = col < 0 ? 0u : 0xffffffffu;
   pdl_wait();  // activations (codes, scales, amax) come from the previous kernel
-  {
+  if (!host) {
     unsigned done = 0;
     while (!done)
       asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], 0;\n selp.u32 %0, 1, 0, p;\n}\n"
@@ -703,6 +740,38 @@ EXPERT_S(k_expert_nvfp4_w13_s, false, 1, 4)  // 16 x 1168 + 16 x 144 = 20992 B
 EXPERT_S(k_expert_nvfp4_w2_s, false, 2, 2)   // 32 x 592 + 32 x 72 = 21248 B
 EXPERT_S(k_expert_mxfp8_w13_s, true, 1, 4)   // 16 x 2320 + 16 x 72 = 38272 B
 EXPERT_S(k_expert_mxfp8_w2_s, true, 2, 2)    // 32 x 1168 + 32 x 36 = 38528 B
+
+// Built into an opt-in module with its own entry points. Stock callers keep their original ABI.
+#ifdef INKLING_HOST_EXPERT_ENTRIES
+#define HOST_EXPERT(NAME, MX, TPB, KS)                                                                \
+  extern "C" __global__ void __launch_bounds__(32 * TPB * KS) NAME(                                   \
+      const uint8_t* codes, const uint8_t* ascales, const float* amax_act, int adiv, const int* grp,   \
+      const uint64_t* slot_table, long w_off, long s_off, int N, int K, const float* amax_w,           \
+      float rcp, bf16* out, uint64_t arena_lo, uint64_t arena_hi) {                                    \
+    expert_body_staged<MX, TPB, KS, true>(codes, ascales, amax_act, adiv, grp, slot_table, w_off,      \
+                                          s_off, N, K, amax_w, rcp, out, arena_lo, arena_hi);          \
+  }
+HOST_EXPERT(k_expert_nvfp4_w13_host_s, false, 1, 4)
+HOST_EXPERT(k_expert_nvfp4_w2_host_s, false, 2, 2)
+HOST_EXPERT(k_expert_mxfp8_w13_host_s, true, 1, 4)
+HOST_EXPERT(k_expert_mxfp8_w2_host_s, true, 2, 2)
+#undef HOST_EXPERT
+#endif
+#ifdef INKLING_BULK_EXPERT_ENTRIES
+#define HOST_EXPERT(NAME, MX, TPB, KS, COMPACT)                                                       \
+  extern "C" __global__ void __launch_bounds__(32 * TPB * KS) NAME(                                   \
+      const uint8_t* codes, const uint8_t* ascales, const float* amax_act, int adiv, const int* grp,   \
+      const uint64_t* slot_table, long w_off, long s_off, int N, int K, const float* amax_w,           \
+      float rcp, bf16* out, uint64_t arena_lo, uint64_t arena_hi) {                                    \
+    expert_body_staged<MX, TPB, KS, true, COMPACT>(codes, ascales, amax_act, adiv, grp, slot_table,   \
+                                   w_off, s_off, N, K, amax_w, rcp, out, arena_lo, arena_hi);         \
+  }
+HOST_EXPERT(k_expert_nvfp4_w13_bulk_s, false, 1, 4, true)
+HOST_EXPERT(k_expert_nvfp4_w2_bulk_s, false, 2, 2, true)
+HOST_EXPERT(k_expert_mxfp8_w13_bulk_s, true, 1, 4, true)
+HOST_EXPERT(k_expert_mxfp8_w2_bulk_s, true, 2, 2, true)
+#undef HOST_EXPERT
+#endif
 
 // ================================================================================================
 // PREFILL (wide-n) expert GEMMs. Rows are grouped per expert (k_group_wide); a CTA stages MT 16-row

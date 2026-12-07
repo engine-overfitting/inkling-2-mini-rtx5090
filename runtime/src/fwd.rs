@@ -22,7 +22,19 @@ use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
+#[path = "../kernels/ext/exact_projections/formats/reconstruct.rs"]
+mod projection_screen;
+#[path = "turn_placement.rs"]
+mod turn_placement;
+use turn_placement::TurnPlacement;
+
 pub const D: usize = 2304;
+#[cfg(feature = "placement-bench")]
+#[path = "placement_bench_engine.rs"]
+pub mod placement_bench;
+#[cfg(feature = "placement-bench")]
+#[path = "route_traffic.rs"]
+mod route_traffic;
 pub const H: usize = 24;
 pub const KVW: usize = 1024; // 8 KV heads x 128
 pub const VOCAB: usize = 200058;
@@ -684,9 +696,9 @@ fn l2pf_exp_ctas() -> u32 {
     *V.get_or_init(|| std::env::var("INKLING_L2PF_EXP_CTAS").ok().and_then(|v| v.parse().ok()).unwrap_or(16))
 }
 /// Task proj-kind-ablation: storage format per projection kind (q, r, gate, sink, k, v, o).
-/// Default for the fast serving constructors (`default_on`): PROJ_DEFAULT_MIX, two-term NVFP4 for the six input
-/// projections and BF16 for wo, the cheapest mix measured indistinguishable from a one-ulp change at ~950k
-/// (results/2026-11-30-proj-kind-ablation). INKLING_FP8_PROJ=1 puts every kind in INKLING_PROJ_FMT (fp8, default,
+/// Historical fast-image and far-KV mix: two-term NVFP4 for the six inputs and BF16 for wo. On all-FP8 KV
+/// this mix alone measured 1.18 one-ULP floors at ~950k. Production serving defaults to checkpoint BF16 for all seven.
+/// INKLING_FP8_PROJ=1 puts every kind in INKLING_PROJ_FMT (fp8, default,
 /// or nv4x2), INKLING_FP8_PROJ=0 every kind in BF16; INKLING_PROJ_MIX="q=bf16,o=nv4x2,..." then overrides single kinds.
 pub const PROJ_DEFAULT_MIX: [u8; 7] = [2, 2, 2, 2, 2, 2, 0];
 fn proj_formats(default_on: bool) -> Result<[u8; 7], String> {
@@ -727,6 +739,60 @@ fn env_bool_default(name: &str, default: bool) -> bool {
     }
 }
 
+/// Global attention partials occupy their own full-size region. Local attention and the
+/// subsequent MoE phase run at different points of the same target stream. The MoE
+/// slices remain disjoint, including the down buffer read by the post-MoE kernel.
+/// Wide global prefill uses a_pscr and a_part together, so a_pscr is kept separate.
+struct VisitScratchReuse {
+    moe_bytes: [usize; 6],
+    local_bytes: usize,
+    phases: VisitPhases,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitPhases { Off, Controller, Full }
+
+impl VisitPhases {
+    fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("0") | Some("off") => Ok(Self::Off),
+            Some("controller") => Ok(Self::Controller),
+            Some("1") | Some("full") => Ok(Self::Full),
+            Some(v) => Err(format!("INKLING_REUSE_PHASE_SCRATCH={v}: expected off, controller or full")),
+        }
+    }
+}
+
+impl VisitScratchReuse {
+    fn for_rows(t_max: usize, phases: VisitPhases) -> Self {
+        let t = t_max + 8;
+        let r8 = 8 * t;
+        Self { moe_bytes: [r8 * D * 2, r8 * D * 2, t * D, t * 144, r8 * 1152, r8 * 72],
+               local_bytes: LA_GROUPS * LA_PART, phases }
+    }
+
+    fn moe_span(&self) -> u64 {
+        self.moe_bytes.iter().map(|&bytes| crate::arena::align_up(bytes as u64, 256)).sum()
+    }
+
+    fn saved_bytes(&self) -> u64 {
+        self.moe_span() + crate::arena::align_up(self.local_bytes as u64, 256)
+    }
+
+    fn bind(&self, scratch: &mut Scratch, partial_bytes: usize) {
+        let base = scratch.a_part;
+        assert!(self.local_bytes <= partial_bytes && self.moe_span() <= partial_bytes as u64);
+        scratch.la_part = base;
+        let mut moe = Bump { base, off: 0, end: base + partial_bytes as u64 };
+        [scratch.gu, scratch.down, scratch.qc1, scratch.qs1, scratch.qc2, scratch.qs2] =
+            self.moe_bytes.map(|bytes| moe.take(bytes));
+    }
+}
+
+fn global_partial_bytes(capacity: u64) -> usize {
+    (part_keys(capacity).div_ceil(1024) + 1) * 8 * 24 * 130 * 4
+}
+
 fn scratch_bytes_for(
     t_max: usize, capacity: u64, swa_stage_plan: &TailStagePlan, conv_stage_plan: &TailStagePlan, lean_vram: bool,
 ) -> u64 {
@@ -754,7 +820,7 @@ fn scratch_bytes_for(
     for b in [t * D, t * 144, r8 * 1152, r8 * 72, (1 + (t + 128) * 9) * 4, 4 * (t + 64), LA_GROUPS * LA_PART, LA_GROUPS * 8 * 4] {
         add(b);
     }
-    add((part_keys(capacity).div_ceil(1024) + 1) * 8 * 24 * 130 * 4);
+    add(global_partial_bytes(capacity));
     add((part_keys(capacity).div_ceil(1024 * 32) + 1) * 8 * 24 * 130 * 4);
     for b in [swa_stage_plan.tail_bytes, conv_stage_plan.tail_bytes, swa_stage_plan.work_bytes, conv_stage_plan.work_bytes,
               td * 2, 4 * BLEND_M_ROWS * 64 * 2, 4 * BLEND_M_ROWS * D * 4, 4 * BLEND_M_ROWS * 4, LOGIT_ROWS * 64 * 8, (LOGIT_ROWS + 1) * 4] {
@@ -765,70 +831,84 @@ fn scratch_bytes_for(
 
 fn build_scratch(
     sbase: u64, scratch_bytes: u64, t_max: usize, capacity: u64,
-    swa_stage_plan: &TailStagePlan, conv_stage_plan: &TailStagePlan, lean_vram: bool,
-) -> Scratch {
+    swa_stage_plan: &TailStagePlan, conv_stage_plan: &TailStagePlan, lean_vram: bool, reuse: Option<&VisitScratchReuse>,
+) -> (Scratch, u64) {
     let t = t_max + 8;
     let td = t * D;
     let r8 = 8 * t;
     let exact_moe_mul = if lean_vram { 0 } else { 1 };
     let mut b = Bump { base: sbase, off: 0, end: sbase + scratch_bytes };
+    let phases = reuse.map_or(VisitPhases::Off, |r| r.phases);
+    let partial_bytes = global_partial_bytes(capacity);
+    let prefill_bytes = 8 * (3 * t + 128) * 3 * 130 * 4;
+    // Reserve the two scan owners first only in the new layout. While their scans
+    // are idle the same addresses hold other activations. Keep the six MoE
+    // slices at the start of a_part, including down used by the post-MoE kernel.
+    let partial = (phases != VisitPhases::Off).then(|| b.take(partial_bytes));
+    let prefill = (phases == VisitPhases::Full).then(|| b.take(prefill_bytes));
+    let moe_span = reuse.map_or(0, VisitScratchReuse::moe_span);
+    let mut controller = partial.map(|base| Bump { base, off: moe_span, end: base + partial_bytes as u64 });
+    let mut pre_post = prefill.map(|base| Bump { base, off: 0, end: base + prefill_bytes as u64 });
+    let mut ctl = |main: &mut Bump, bytes| controller.as_mut().unwrap_or(main).take(bytes);
+    let mut pp = |main: &mut Bump, bytes| pre_post.as_mut().unwrap_or(main).take(bytes);
     let blocks = (0..12).map(|_| b.take(td * 2)).collect();
-    Scratch {
+    let dedicated = |bytes| if reuse.is_some() { 0 } else { bytes };
+    let mut scratch = Scratch {
         blocks,
-        inputs: [b.take(3 * td * 4), b.take(3 * td * 4)],
+        inputs: [ctl(&mut b, 3 * td * 4), ctl(&mut b, 3 * td * 4)],
         dests: b.take(td * 4),
         messages: b.take(4 * td * 4),
-        xs: b.take(3 * td * 2),
-        pair: b.take(2 * td * 2),
-        hidden: b.take(t * 64 * 2),
-        g: b.take(td * 4),
-        f: b.take(td * 4),
-        blend: b.take(td * 4),
-        qraw: b.take(t * 3072 * 2),
-        rraw: b.take(t * 384 * 2),
+        xs: ctl(&mut b, 3 * td * 2),
+        pair: ctl(&mut b, 2 * td * 2),
+        hidden: ctl(&mut b, t * 64 * 2),
+        g: ctl(&mut b, td * 4),
+        f: ctl(&mut b, td * 4),
+        blend: ctl(&mut b, td * 4),
+        qraw: pp(&mut b, t * 3072 * 2),
+        rraw: pp(&mut b, t * 384 * 2),
         gate: b.take(t * 3072 * 2),
         sink: b.take(t * 24 * 2),
-        kdyn: b.take(t * 32 * 2),
-        vdyn: b.take(t * 32 * 2),
-        yk: b.take(t * KVW * 2),
-        yv: b.take(t * KVW * 2),
-        k: b.take(t * KVW * 2),
-        v: b.take(t * KVW * 2),
+        kdyn: pp(&mut b, t * 32 * 2),
+        vdyn: pp(&mut b, t * 32 * 2),
+        yk: pp(&mut b, t * KVW * 2),
+        yv: pp(&mut b, t * KVW * 2),
+        k: pp(&mut b, t * KVW * 2),
+        v: pp(&mut b, t * KVW * 2),
         q: b.take(t * 3072 * 2),
         rq: b.take(t * 384 * 2),
         o: b.take(t * 3072 * 4),
         lse: b.take(t * 24 * 4),
         core: b.take(t * 3072 * 2),
-        attn_out: b.take(td * 2),
-        mix: b.take(td * 4),
-        mlp_in: b.take(td * 2),
+        attn_out: pp(&mut b, td * 2),
+        mix: pp(&mut b, td * 4),
+        mlp_in: pp(&mut b, td * 2),
         rlogits: b.take(t * 128 * 4),
         ids: b.take(t * 8 * 4),
         gammas: b.take(t * 8 * 4),
         a1: b.take(r8 * D * 2 * exact_moe_mul),
         amax1: b.take(r8 * 4),
-        gu: b.take(r8 * D * 2),
+        gu: b.take(dedicated(r8 * D * 2)),
         h: b.take(r8 * 1152 * 2 * exact_moe_mul),
         a2: b.take(r8 * 1152 * 2 * exact_moe_mul),
         amax2: b.take(r8 * 4),
-        down: b.take(r8 * D * 2),
-        y: b.take(td * 2),
-        embed_rows: b.take(td * 2),
+        down: b.take(dedicated(r8 * D * 2)),
+        y: pp(&mut b, td * 2),
+        embed_rows: ctl(&mut b, td * 2),
         logits: b.take(LOGIT_ROWS * VOCAB * 4),
         argmax: b.take(64 * 4),
         scores: if lean_vram { 0 } else { b.take(ATT_ROWS * H * (capacity as usize).min(EXACT_KEYS) * 8) },
         a_bias: b.take(t.max(8) * H * 1024 * 2),
-        qc1: b.take(t * D),
-        qs1: b.take(t * 144),
-        qc2: b.take(r8 * 1152),
-        qs2: b.take(r8 * 72),
+        qc1: b.take(dedicated(t * D)),
+        qs1: b.take(dedicated(t * 144)),
+        qc2: b.take(dedicated(r8 * 1152)),
+        qs2: b.take(dedicated(r8 * 72)),
         grp: b.take((1 + (t + 128) * 9) * 4),
         counters: b.take(4 * (t + 64)),
         route_hist: b.take(48 * 8 * 4 + ROUTE_HIST_M_BYTES),
-        la_part: b.take(LA_GROUPS * LA_PART),
+        la_part: b.take(dedicated(LA_GROUPS * LA_PART)),
         la_ctr: b.take(LA_GROUPS * 8 * 4),
-        a_pscr: b.take(8 * (3 * t + 128) * 3 * 130 * 4),
-        a_part: b.take((part_keys(capacity).div_ceil(1024) + 1) * 8 * 24 * 130 * 4),
+        a_pscr: prefill.unwrap_or_else(|| b.take(prefill_bytes)),
+        a_part: partial.unwrap_or_else(|| b.take(partial_bytes)),
         a_gpart: b.take((part_keys(capacity).div_ceil(1024 * 32) + 1) * 8 * 24 * 130 * 4),
         stage_swa: b.take(swa_stage_plan.tail_bytes),
         stage_conv: b.take(conv_stage_plan.tail_bytes),
@@ -840,7 +920,12 @@ fn build_scratch(
         ctr_m: b.take(4 * BLEND_M_ROWS * 4),
         am_part: b.take(LOGIT_ROWS * 64 * 8),
         am_ctr: b.take((LOGIT_ROWS + 1) * 4),
+    };
+    if let Some(layout) = reuse {
+        layout.bind(&mut scratch, global_partial_bytes(capacity));
     }
+    let phase_savings = controller.map_or(0, |p| p.off - moe_span) + pre_post.map_or(0, |p| p.off);
+    (scratch, phase_savings)
 }
 
 /// Task verify-clean-floor: multi-row routing history after the T=1 one in `route_hist`: per visit [rows, ids[8][8]] i32.
@@ -1159,6 +1244,15 @@ fn sampled_verify_family_max() -> usize {
 fn scan16_one() -> bool {
     static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *M.get_or_init(|| env_bool_default("INKLING_SCAN16", true))
+}
+/// task joint-kv-default (review P1-1): every 9..16-row forward scans the global KV with the sampled-verify
+/// wide family (one u-family launch, else one launch per 8-row group), not only sampled verification. Appends
+/// and greedy / teacher-forced blocks of 9..16 rows used n4 / n6t3 (sk = 32) above 512k keys, which the joint
+/// K+V reader does not implement, so a packed session fell back to the host-mapped raw view. The choice depends
+/// only on t, so raw and joint storage on one executable run the same kernels. Projections, local attention and
+/// MoE keep their prefill path for these rows (decode_family_rows is unchanged).
+pub(crate) fn wide_scan_rows(t: usize) -> bool {
+    (DEFAULT_DECODE_ROWS + 1..=SCANM_MAX_ROWS).contains(&t)
 }
 fn scanm_split8() -> bool {
     static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1569,6 +1663,9 @@ pub struct AutoAliasState {
 /// evidence. Make-room events alias the least-scored resident experts and use the cheap path (shrink_static).
 struct ExactAdapt {
     hits: cuda::DeviceBuffer,
+    balance_batch: bool,
+    turn: TurnPlacement,
+    draft_swaps: bool,
     ema: Vec<f64>,
     /// static rank position of every key (0 = coldest): the tie-break
     rank: Vec<usize>,
@@ -1640,10 +1737,36 @@ impl FarGlobalKv {
     }
 }
 
+/// Frontier shared by serving proposal width and pressure-gated lossless KV.
+pub const LONG_KV_FRONTIER: u64 = 700_000;
+
 #[derive(Clone, Copy, PartialEq)]
-enum StorageMode { Native, SwaAblation, Bf16Oracle, FarNvfp4(u32), ElasticFarNvfp4 }
+enum StorageMode { Native, SwaAblation, Bf16Oracle, FarNvfp4(u32), ElasticFarNvfp4, JointFp8, JointThreshold }
+
+#[cfg(feature = "joint-fp8")]
+#[path = "joint_serving.rs"]
+mod joint_serving;
+#[cfg(feature = "joint-checkpoint")]
+#[path = "joint_checkpoint_serving.rs"]
+mod joint_checkpoint_serving;
+#[cfg(feature = "joint-checkpoint")]
+pub use crate::kv::joint_kv_store::idle::{IdleInterrupt, IdleProgress};
 
 pub struct Engine {
+    #[cfg(feature = "joint-fp8")]
+    joint: Option<joint_serving::Serving>,
+    #[cfg(feature = "joint-fp8")]
+    joint_threshold: bool,
+    #[cfg(feature = "joint-checkpoint")]
+    joint_idle: Option<crate::kv::joint_kv_store::idle::IdleStore>,
+    #[cfg(feature = "joint-checkpoint")]
+    joint_idle_generation: Option<u64>,
+    #[cfg(feature = "joint-checkpoint")]
+    joint_idle_completions: u64,
+    #[cfg(feature = "placement-bench")]
+    route_traffic: Option<RefCell<route_traffic::RouteTraffic>>,
+    #[cfg(feature = "placement-bench")]
+    document_hits: Option<cuda::DeviceBuffer>,
     dspark_storage: Option<cuda::DeviceBuffer>,
     // Field order is deliberate: mapped backing must die while Runtime/context still lives.
     oracle: RefCell<Option<crate::oracle::Oracle>>,
@@ -1790,35 +1913,70 @@ impl Engine {
     /// Production chat and benchmark policy. Exact KV uses the existing high-pressure expert alias;
     /// fast KV can seal old values. An optional draft reads the quantized head independently of the target.
     pub fn new_for_serving(cfg: EngineConfig, modes: Modes, fast_kv: bool, images: bool, head: ServingHead, draft: bool) -> Result<Engine, String> {
+        Self::new_serving_policy(cfg, modes, fast_kv, images, head, draft, false)
+    }
+
+    #[cfg(feature = "joint-checkpoint")]
+    pub fn new_checkpoint_serving(cfg: EngineConfig, modes: Modes, fast_kv: bool, head: ServingHead, draft: bool) -> Result<Engine, String> {
+        Self::new_serving_policy(cfg, modes, fast_kv, true, head, draft, true)
+    }
+
+    fn new_serving_policy(cfg: EngineConfig, modes: Modes, fast_kv: bool, images: bool, head: ServingHead, draft: bool, checkpoints: bool) -> Result<Engine, String> {
         if cfg.kv != Dtype::Fp8 || modes.global_attention != Arith::Fast || modes.unembedding != Arith::Fast {
             return Err("serving requires FP8 KV, fast global attention and fast output arithmetic".into());
         }
+        let joint_env = std::env::var("INKLING_JOINT_FP8");
+        let mut joint_mode = joint_env.as_deref();
+        // task joint-kv-default (user decision 2026-12-06): the lossless joint K+V far KV is the default
+        // in builds that carry its readers, under the staged threshold rule (>= LONG_KV_FRONTIER rows and
+        // cold experts to repay). Lossy (fast) KV keeps its own sealing policy. INKLING_JOINT_FP8=0 is the
+        // off switch; below the frontier the threshold policy resolves to the stock storage mode anyway.
+        if cfg!(feature = "joint-fp8-prefill") && !fast_kv && matches!(joint_mode, Err(std::env::VarError::NotPresent) | Ok("")) {
+            joint_mode = Ok("threshold");
+        }
+        if checkpoints {
+            match joint_mode {
+                Err(std::env::VarError::NotPresent) | Ok("" | "threshold") => joint_mode = Ok("threshold"),
+                _ => return Err("checkpoint serving requires threshold original-FP8 storage".into()),
+            }
+        }
+        let storage = match joint_mode {
+            Err(std::env::VarError::NotPresent) | Ok("") | Ok("0") => StorageMode::ElasticFarNvfp4,
+            Ok("threshold") if fast_kv => return Err("threshold joint FP8 requires original-FP8 serving".into()),
+            Ok("threshold") if !cfg!(feature = "joint-fp8-prefill") => return Err("threshold joint FP8 requires joint-fp8-prefill".into()),
+            Ok("threshold") if !checkpoints && cfg.capacity < LONG_KV_FRONTIER => StorageMode::ElasticFarNvfp4,
+            Ok("threshold") => StorageMode::JointThreshold,
+            Ok("1") if fast_kv => return Err("joint FP8 requires original-FP8 serving".into()),
+            Ok("1") if cfg!(feature = "joint-fp8") => StorageMode::JointFp8,
+            Ok("1") => return Err("INKLING_JOINT_FP8=1 requires the joint-fp8 build feature".into()),
+            _ => return Err("INKLING_JOINT_FP8 must be 0, 1 or threshold".into()),
+        };
         let heads = Some((head, draft));
         let mut eng = if images {
-            Self::new_image_engine_with_heads(cfg, modes, StorageMode::ElasticFarNvfp4, heads)?
+            Self::new_image_engine_with_heads(cfg, modes, storage, false, heads)?
         } else {
-            let mut eng = Self::new_internal2(cfg, Dtype::Fp8, StorageMode::ElasticFarNvfp4, true, true, heads)?;
+            let mut eng = Self::new_internal2(cfg, Dtype::Fp8, storage, true, false, heads)?;
             eng.modes = modes;
             eng
         };
         if !fast_kv {
-            eng.enable_exact_kv()?;
             eng.strict_fp8_kv = true;
+            eng.enable_exact_kv()?;
         }
         Ok(eng)
     }
 
     fn new_image_engine(cfg: EngineConfig, modes: Modes, storage: StorageMode) -> Result<Engine, String> {
-        Self::new_image_engine_with_heads(cfg, modes, storage, None)
+        Self::new_image_engine_with_heads(cfg, modes, storage, modes.projections == Arith::Fast, None)
     }
 
-    fn new_image_engine_with_heads(cfg: EngineConfig, modes: Modes, storage: StorageMode, heads: Option<(ServingHead, bool)>) -> Result<Engine, String> {
+    fn new_image_engine_with_heads(cfg: EngineConfig, modes: Modes, storage: StorageMode, default_low_bit_proj: bool, heads: Option<(ServingHead, bool)>) -> Result<Engine, String> {
         if cfg.expert_layers != (0..N_LAYERS).collect::<Vec<_>>() {
             return Err("session images require all 24 target expert layers".into());
         }
         let mut identity = crate::session_image::computation_identity(&cfg.snapshot, modes)?;
         let swa_dtype = cfg.kv;
-        let mut eng = Self::new_internal2(cfg, swa_dtype, storage, modes.unembedding == Arith::Fast, modes.projections == Arith::Fast, heads)?;
+        let mut eng = Self::new_internal2(cfg, swa_dtype, storage, modes.unembedding == Arith::Fast, default_low_bit_proj, heads)?;
         let after = crate::session_image::computation_identity(&eng.cfg.snapshot, modes)?;
         if after != identity { return Err("checkpoint changed while loading Engine".into()); }
         if eng.local_tiles.is_some() && modes.local_attention == Arith::Fast && eng.cfg.kv == Dtype::Fp8 {
@@ -1906,12 +2064,15 @@ impl Engine {
         Self::new_internal2(cfg, swa_dtype, storage, default_fp8_unembed, matches!(storage, StorageMode::FarNvfp4(_) | StorageMode::ElasticFarNvfp4), None)
     }
 
-    /// `default_fp8_proj` (tasks fp8-attn-proj, proj-kind-ablation): the fast serving constructors (far-KV engines,
-    /// image engines with Fast projections) store the attention projections as PROJ_DEFAULT_MIX (two-term NVFP4
-    /// inputs, BF16 wo); Engine::new and the exact-capable / diagnostic constructors keep BF16. See proj_formats for
-    /// the environment overrides (INKLING_FP8_PROJ, INKLING_PROJ_FMT, INKLING_PROJ_MIX).
+    /// `default_fp8_proj` selects the historical mixed format for legacy constructors. Production serving uses
+    /// original BF16 weights unless an explicit format override is supplied. See `proj_formats`.
     fn new_internal2(cfg: EngineConfig, swa_dtype: Dtype, storage: StorageMode, default_fp8_unembed: bool, default_fp8_proj: bool, heads: Option<(ServingHead, bool)>) -> Result<Engine, String> {
         crate::util::start_mark("engine: begin");
+        let joint = matches!(storage, StorageMode::JointFp8 | StorageMode::JointThreshold);
+        #[cfg(feature = "joint-fp8")]
+        let joint_threshold = storage == StorageMode::JointThreshold;
+        let storage = if joint { StorageMode::ElasticFarNvfp4 } else { storage };
+
         let oracle_enabled = storage == StorageMode::Bf16Oracle;
         let swa_quality_only = storage == StorageMode::SwaAblation;
         if cfg.capacity == 0 || cfg.capacity > MODEL_CONTEXT_TOKENS || cfg.t_max == 0 || cfg.t_max > 65536 {
@@ -1941,7 +2102,39 @@ impl Engine {
         let fp8_unembed = target_fp8_unembed || heads.is_some_and(|(_, draft)| draft);
         let proj_fmt = proj_formats(default_fp8_proj)?;
         let fp8_proj = proj_fmt.iter().any(|&f| f != crate::engine::PROJ_BF16_FMT);
-        let scratch_bytes = scratch_bytes_for(cfg.t_max as usize, cfg.capacity, &swa_stage_plan, &conv_stage_plan, lean_vram);
+        let projection_screen = projection_screen::from_env(fp8_proj)?;
+        let ordinary_scratch = scratch_bytes_for(cfg.t_max as usize, cfg.capacity, &swa_stage_plan, &conv_stage_plan, lean_vram);
+        // At 512 rows the normal serving region is fixed; its addresses never move over a turn.
+        // Leave alternate constructors (including a_part_ptr probes) and elastic resize paths alone.
+        // task joint-kv-default: full phase-scratch reuse is the default wherever its preconditions hold
+        // (lean full-context serving, t_max=512; validated 3 seeds x 8 kinds, frees ~135 MiB).
+        // INKLING_REUSE_PHASE_SCRATCH=off turns it off; an explicit value keeps its strict checks.
+        let phases = if heads.is_some() {
+            match std::env::var("INKLING_REUSE_PHASE_SCRATCH").ok().as_deref() {
+                None if cfg.t_max == 512 && cfg.capacity == MODEL_CONTEXT_TOKENS && lean_vram => VisitPhases::Full,
+                v => VisitPhases::parse(v)?,
+            }
+        } else { VisitPhases::Off };
+        let reuse = if heads.is_some() && (phases != VisitPhases::Off || env_on_default_off("INKLING_REUSE_VISIT_SCRATCH")) {
+            if cfg.t_max != 512 || cfg.capacity != MODEL_CONTEXT_TOKENS || !lean_vram {
+                return Err("fixed visit scratch reuse requires lean full-context serving with t_max=512".into());
+            }
+            Some(VisitScratchReuse::for_rows(cfg.t_max as usize, phases))
+        } else { None };
+        // Run the same address planner at base zero to size the optional slices before
+        // reserving the arena. Its padded shapes and alignment have a single source.
+        let phase_savings = if phases == VisitPhases::Off { 0 } else {
+            build_scratch(0, ordinary_scratch, cfg.t_max as usize, cfg.capacity,
+                          &swa_stage_plan, &conv_stage_plan, lean_vram, reuse.as_ref()).1
+        };
+        let scratch_bytes = ordinary_scratch - reuse.as_ref().map_or(0, VisitScratchReuse::saved_bytes) - phase_savings;
+        if phase_savings != 0 {
+            eprintln!("PHASE_SCRATCH extra_saved_bytes={phase_savings}");
+        }
+        if reuse.is_some() {
+            eprintln!("VISIT_SCRATCH ordinary_bytes={ordinary_scratch} reserved_bytes={scratch_bytes} saved_bytes={}",
+                      ordinary_scratch - scratch_bytes);
+        }
         let elastic_scratch = far_policy.is_some() && cfg.t_max > 512;
         let mut extra = kvc.fixed_regions();
         let nk = extra.len();
@@ -1956,7 +2149,7 @@ impl Engine {
             snapshot: cfg.snapshot.clone(),
             arena_bytes: cfg.arena_bytes,
             slot_units: n_slots,
-            extent_bytes: far_policy.as_ref().map_or_else(|| kvc.kv_unit(), |p| p.kv_unit()),
+            extent_bytes: if joint { 2 * MIB } else { far_policy.as_ref().map_or_else(|| kvc.kv_unit(), |p| p.kv_unit()) },
             extents: 0,
             scratch_bytes: if elastic_scratch { 2 * MIB } else { scratch_bytes },
             staging_bufs: 8,
@@ -1976,6 +2169,9 @@ impl Engine {
         let opts = crate::loader::LoadOptions::start()?;
         rt.load_resident(opts)?;
         crate::util::start_mark("engine: resident weights");
+        if let Some(formats) = projection_screen {
+            projection_screen::apply(&rt, formats)?;
+        }
         if !fp8_proj {
             if let Ok(f) = std::env::var("INKLING_PROJ_FAKEQ") { proj_fakeq(&rt, &f)?; }
         }
@@ -1993,7 +2189,7 @@ impl Engine {
         let pool = crate::kv::HostPool::new(stage_host, cfg.host_snap_bytes);
         let mut kv = KvManager::new(kvc, mem, rt.elastic.clone(), &kv_offs, pool)?;
         let far_global_kv = if let (Some(policy), Some(near)) = (far_policy, far_near) {
-            kv.enable_far_nvfp4_window(near)?;
+            if joint { kv.bind_far_policy(policy, 2 * MIB)?; } else { kv.enable_far_nvfp4_window(near)?; }
             Some(FarGlobalKv::load(policy, storage == StorageMode::ElasticFarNvfp4, n_slots)?)
         } else { None };
         crate::util::start_mark("engine: KV manager");
@@ -2350,7 +2546,8 @@ impl Engine {
             Some(ku) => rt.arena.ptr + ku.offset,
             None => rt.arena.ptr + region(&rt, crate::engine::SCRATCH),
         };
-        let s = build_scratch(sbase, scratch_bytes, cfg.t_max as usize, cfg.capacity, &swa_stage_plan, &conv_stage_plan, lean_vram);
+        let (s, bound_phase_savings) = build_scratch(sbase, scratch_bytes, cfg.t_max as usize, cfg.capacity, &swa_stage_plan, &conv_stage_plan, lean_vram, reuse.as_ref());
+        assert_eq!(bound_phase_savings, phase_savings);
         // task engine-start-time: the quantized projections / FP8 unembedding come from the workspace cache when it
         // holds this weight file's and these formats' bytes (spot-checked), else they are computed and stored
         let qcache = crate::quant_cache::QuantCache::for_runtime(&rt).unwrap_or_else(|e| { eprintln!("quant cache: off ({e})"); None });
@@ -2388,6 +2585,10 @@ impl Engine {
         zero_scratch_counters(&s, cfg.t_max as usize)?;
         let host = host;
         let mut built = Engine {
+            #[cfg(feature = "placement-bench")]
+            route_traffic: route_traffic::RouteTraffic::configured()?,
+            #[cfg(feature = "placement-bench")]
+            document_hits: None,
             dspark_storage: None,
             oracle: RefCell::new(oracle),
             residency: RefCell::new(None),
@@ -2477,6 +2678,16 @@ impl Engine {
             cfg,
             _host: host,
             exact_kv: None,
+            #[cfg(feature = "joint-fp8")]
+            joint: if joint && !joint_threshold { Some(joint_serving::Serving::load(false)?) } else { None },
+            #[cfg(feature = "joint-fp8")]
+            joint_threshold,
+            #[cfg(feature = "joint-checkpoint")]
+            joint_idle: None,
+            #[cfg(feature = "joint-checkpoint")]
+            joint_idle_generation: None,
+            #[cfg(feature = "joint-checkpoint")]
+            joint_idle_completions: 0,
             strict_fp8_kv: false,
             auto_alias: std::env::var("INKLING_AUTO_ALIAS").map_or(true, |v| v != "0"),
             auto_alias_engaged: None,
@@ -2625,9 +2836,8 @@ impl Engine {
         let e = self.kv.cfg.e;
         stats.far_rows = self.kv.far_rows();
         stats.near_rows = self.kv.near_rows();
-        let packed = stats.far_rows / e; // only full extents can be packed
-        stats.nvfp4_bytes = self.kv.kinds[0].log.iter().filter(|h| h.ext.dtype.is_packed()).map(|h| h.ext.total_bytes()).sum();
-        stats.fp8_bytes = (kind.log.len() as u64 - packed) * global.extent_bytes(e, Dtype::Fp8);
+        stats.nvfp4_bytes = self.kv.kinds[0].log.iter().filter(|h| h.ext.dtype.is_lossy()).map(|h| h.ext.total_bytes()).sum();
+        stats.fp8_bytes = kind.log.iter().filter(|h| h.ext.dtype == ExtentFormat::Fp8).count() as u64 * global.extent_bytes(e, Dtype::Fp8);
         stats.seal_calls = self.kv.counters.sealed_extents;
         stats.seal_source_bytes = self.kv.counters.sealed_source_bytes;
         stats.seal_packed_bytes = self.kv.counters.sealed_destination_bytes;
@@ -2654,8 +2864,13 @@ impl Engine {
         if self.exact_kv.as_ref().is_some_and(|x| !x.auto) {
             // task exact-kv-mode: never seal while cold experts can make room; seal only beyond that
             let requests = self.kv.far_append_requests(t);
-            let reserve = self.exact_kv_reserve(self.exact_kv.as_ref().unwrap().cold);
-            if self.kv.elastic.kv_requests_fit(&requests, reserve) { return Ok(()); }
+            if self.strict_fp8_kv && self.residency.get_mut().is_none()
+                && self.kv.n / self.kv.cfg.e != (self.kv.n + t) / self.kv.cfg.e {
+                self.auto_alias_preload_gate();
+            }
+            // An append entirely inside the current extent needs neither space nor a placement forecast.
+            if self.strict_fp8_kv && requests.is_empty() && !force { return Ok(()); }
+            if self.auto_alias_fits(&requests) { return Ok(()); }
             if self.exact_kv_make_room(&requests)? { return Ok(()); }
             if self.strict_fp8_kv {
                 return Err("exact FP8 KV does not fit even with all experts on the host".into());
@@ -2823,20 +3038,34 @@ impl Engine {
     pub fn set_prefill_far4_far_q1(&mut self, on: bool) {
         if let Some(p) = self.prefill_far4.get_mut().as_mut() { p.far_q1 = on; }
     }
+    fn prefill_far_work_bytes(&self) -> u64 {
+        ((self.cfg.capacity.div_ceil(1024)) + 1) * 8 * 24 * 130 * 4
+    }
+
     fn prefill_far4_visit(&self, x: AttnExt, n0: u64, t: usize) -> Result<bool, String> {
         let mut guard = self.prefill_far4.borrow_mut();
         let Some(pf) = guard.as_mut() else { return Ok(false); };
         if self.oracle.borrow().is_some() { return Ok(false); }
+        #[cfg(feature = "joint-fp8")]
+        let direct = self.joint.as_ref().and_then(|j| j.direct_fn());
+        #[cfg(not(feature = "joint-fp8"))]
+        let direct = None;
         let log = &self.kv.kinds[0].log;
         let mut runs: Vec<(crate::kv::ExtentFormat, usize)> = Vec::new();
         for h in log.iter() {
-            match runs.last_mut() { Some(r) if r.0 == h.ext.dtype => r.1 += 1, _ => runs.push((h.ext.dtype, 1)) }
+            let mut format = h.ext.dtype;
+            if format == ExtentFormat::JointFp8 {
+                #[cfg(feature = "joint-fp8")]
+                if self.joint.as_ref().is_some_and(|j| j.wide_active || j.direct_active) { format = ExtentFormat::Fp8; }
+            }
+            match runs.last_mut() { Some(r) if r.0 == format => r.1 += 1, _ => runs.push((format, 1)) }
         }
         let s = &self.s;
         // the decode partial buffer (s.a_part) is idle during a T > 8 visit
-        let work_bytes = ((self.cfg.capacity as usize).div_ceil(1024) + 1) * 8 * 24 * 130 * 4;
-        pf.visit(self.stream(), x, &runs, n0, t, s.q, s.a_bias, s.gate, s.sink, s.a_pscr, s.core, s.lse, s.o,
-                 s.a_part, work_bytes as u64)
+        let used = pf.visit(self.stream(), x, direct, &runs, n0, t, s.q, s.a_bias, s.gate, s.sink, s.a_pscr, s.core, s.lse, s.o,
+                 s.a_part, self.prefill_far_work_bytes())?;
+        if direct.is_some() && !used { return Err("stock-only prefill cannot read a packed resident table".into()); }
+        Ok(used)
     }
     /// Feature `offload-drop`: cumulative RouteDma prepare host ms [GPU wait, host work, promotion copies].
     #[cfg(feature = "offload-drop")]
@@ -2884,7 +3113,8 @@ impl Engine {
     /// Task spec-full-context-alias: Some once the automatic alias has engaged (until auto_alias_release).
     pub fn auto_alias_state(&self) -> Option<AutoAliasState> {
         let (engaged_at, engage_ms) = self.auto_alias_engaged?;
-        let x = self.exact_kv.as_ref().filter(|x| x.auto)?;
+        let x = self.exact_kv.as_ref().filter(|x| x.auto || self.strict_fp8_kv)?;
+        if x.cold == 0 || self.residency_mode != Some(ResidencyMode::AliasOnly) { return None; }
         Some(AutoAliasState { engaged_at, aliased: x.cold, events: x.events, make_room_ms: x.make_room_ms, engage_ms,
             adapt: x.adapt.as_ref().map(|a| a.stats).unwrap_or_default() })
     }
@@ -2915,14 +3145,15 @@ impl Engine {
         let unit = self.kv.elastic.kv_unit();
         let g = self.kv.kinds[0].spec.global.as_ref()?;
         let fp8_b = g.extent_bytes(e, Dtype::Fp8).div_ceil(unit) * unit;
-        let packed_b = far.policy.packed_units() * unit;
+        // Strict serving keeps each extent in FP8 throughout its lifetime.
+        let growth_b = if self.strict_fp8_kv { fp8_b } else { far.policy.packed_units() * unit };
         let st = self.rt.elastic.stats();
         let top = st.highest_used_unit_end.unwrap_or(st.base);
         let free = st.boundary.saturating_sub(top) + st.kv_carved.saturating_sub(st.kv_used) * st.kv_unit;
         let w = policy.retain_rows().div_ceil(e) + 1;
         let log = &self.kv.kinds[0].log;
         let fp8_now = log.iter().filter(|h| h.ext.dtype == ExtentFormat::Fp8).count() as u64;
-        let seal_gain = fp8_now.saturating_sub(w) * (fp8_b - packed_b);
+        let seal_gain = fp8_now.saturating_sub(w) * (fp8_b - growth_b);
         let shrink_gain = if self.scratch_kv.is_some() && self.t_max > 512 {
             let cur = scratch_bytes_for(self.t_max, self.cfg.capacity, &self.swa_stage_plan, &self.conv_stage_plan, self.lean_vram);
             let sw = TailStagePlan::new(512, self.swa_ring_cap, 40, &[KVW * self.swa_dtype.bytes() as usize, KVW * self.swa_dtype.bytes() as usize]);
@@ -2930,8 +3161,8 @@ impl Engine {
             let small = scratch_bytes_for(512, self.cfg.capacity, &sw, &cv, self.lean_vram);
             (cur.div_ceil(unit) * unit).saturating_sub(small.div_ceil(unit) * unit)
         } else { 0 };
-        let room = (free + seal_gain + shrink_gain).saturating_sub(packed_b);
-        let tokens = room * e / packed_b;
+        let room = (free + seal_gain + shrink_gain).saturating_sub(growth_b);
+        let tokens = room * e / growth_b;
         let cap = self.kv.cfg.capacity.min(self.cfg.capacity);
         Some((tokens, self.kv.n + tokens < cap))
     }
@@ -2964,7 +3195,9 @@ impl Engine {
     /// Pinned host bytes of the automatic alias now (the preload or the manager's backing): task alias-preload-gate.
     pub fn auto_alias_host_bytes(&self) -> u64 {
         let pre = self.alias_preload.as_ref().map_or(0, |p| p.bytes());
-        let man = if self.exact_kv.as_ref().is_some_and(|x| x.auto) { self.residency.borrow().as_ref().map_or(0, |m| m.pinned_bytes()) } else { 0 };
+        let active = self.residency_mode == Some(ResidencyMode::AliasOnly)
+            && self.exact_kv.as_ref().is_some_and(|x| x.auto || self.strict_fp8_kv);
+        let man = if active { self.residency.borrow().as_ref().map_or(0, |m| m.pinned_bytes()) } else { 0 };
         pre + man
     }
     /// Would `requests` succeed as the default allocates them? Not engaged: exactly as alloc_kv with NoEviction would
@@ -2973,9 +3206,10 @@ impl Engine {
     fn auto_alias_fits(&self, requests: &[(u64, u64)]) -> bool {
         let cold = self.exact_kv.as_ref().map_or(0, |x| x.cold);
         if !self.kv.elastic.kv_requests_fit(requests, self.exact_kv_reserve(cold)) { return false; }
+        if requests.is_empty() { return true; }
         match self.kv.elastic.kv_requests_sim(requests) {
             None => false,
-            Some(moved) => !moved || self.exact_kv.is_none(),
+            Some(moved) => !moved || self.residency_mode.is_none(),
         }
     }
     /// Make `requests` (KV unit runs) fit beside the resident experts: nothing if they fit, else alias (engaging the
@@ -3030,13 +3264,25 @@ impl Engine {
         self.detach_residency()?;
         if self.strict_fp8_kv {
             // A new chat returns experts to the GPU and keeps the all-FP8 policy armed for its next long turn.
-            self.exact_kv.as_mut().unwrap().cold = 0;
+            let ek = self.exact_kv.as_mut().unwrap();
+            ek.cold = 0;
+            ek.events = 0;
+            ek.make_room_ms = 0.0;
+            if let Some(a) = &ek.adapt {
+                ek.order.sort_unstable_by_key(|&key| a.rank[key]);
+            }
         } else {
             self.exact_kv = None;
         }
         self.auto_alias_engaged = None;
         self.alias_preload = None;
         Ok(true)
+    }
+    /// New chat also discards the previous turn when there is no alias to release, or a long base still needs one.
+    pub fn reset_chat_placement(&mut self) -> Result<bool, String> {
+        let released = self.auto_alias_release();
+        if !matches!(released, Ok(true)) { self.clear_adapt_history(false)?; }
+        released
     }
     /// Task exact-kv-adaptive-alias: turn on the adaptive alias set of an exact-mode engine (also mid-session; the
     /// current aliased set is the starting point). Parameters: see ExactAdapt.
@@ -3046,7 +3292,10 @@ impl Engine {
         cuda::memset_d8(hits.ptr, 0, hits.bytes).map_err(|e| e.to_string())?;
         let mut rank = vec![0; N_LAYERS * N_EXPERTS];
         for (i, &k) in ek.order.iter().enumerate() { rank[k] = i; }
-        ek.adapt = Some(ExactAdapt { hits, ema: vec![0.0; N_LAYERS * N_EXPERTS], rank, forwards: 0, interval, decay, ratio, margin,
+        let balance_batch = std::env::var("INKLING_EXACT_KV_BALANCE_BATCH").as_deref() == Ok("1");
+        let turn = TurnPlacement::new(env_bool_default("INKLING_EXACT_KV_TURN", self.strict_fp8_kv));
+        let draft_swaps = env_bool_default("INKLING_EXACT_KV_DRAFT_SWAP", true);
+        ek.adapt = Some(ExactAdapt { hits, balance_batch, turn, draft_swaps, ema: vec![0.0; N_LAYERS * N_EXPERTS], rank, forwards: 0, interval, decay, ratio, margin,
             max_swaps, stats: ExactAdaptStats::default() });
         // graphs captured without the counter launch must be re-captured with it
         self.drain_and_destroy_graphs()?;
@@ -3068,23 +3317,53 @@ impl Engine {
             .unwrap_or(if adapt { 2 } else { EXACT_HEADROOM_EXTENTS })
     }
     pub fn exact_kv_adapt_stats(&self) -> Option<ExactAdaptStats> { self.exact_kv.as_ref()?.adapt.as_ref().map(|a| a.stats) }
-    /// Device pointer of the hit counter (u32 [24 * 128]) when the adaptive set is on.
-    fn exact_hits_ptr(&self) -> Option<u64> { self.exact_kv.as_ref()?.adapt.as_ref().map(|a| a.hits.ptr) }
+    fn clear_adapt_history(&mut self, keep_open_prompt: bool) -> Result<(), String> {
+        if let Some(a) = self.exact_kv.as_mut().and_then(|ek| ek.adapt.as_mut()) {
+            cuda::memset_d8(a.hits.ptr, 0, a.hits.bytes).map_err(|e| e.to_string())?;
+            a.ema.fill(0.0);
+            a.forwards = 0;
+            a.turn.clear_history(keep_open_prompt);
+            a.stats = ExactAdaptStats::default();
+        }
+        Ok(())
+    }
+    /// Only a live AliasOnly placement can act on the router counts.
+    fn exact_hits_ptr(&self) -> Option<u64> {
+        let a = self.exact_kv.as_ref()?.adapt.as_ref()?;
+        self.residency.borrow().as_ref()?.supports_graph_capture().then_some(a.hits.ptr)
+    }
     /// Task exact-kv-adaptive-alias: between forwards, every `interval` forwards, update the scores and swap.
     /// `force` runs the check now (tests).
     pub fn exact_kv_adapt_check(&mut self, force: bool) -> Result<usize, String> {
-        let Some(a) = self.exact_kv.as_mut().and_then(|x| x.adapt.as_mut()) else { return Ok(0) };
+        if self.exact_hits_ptr().is_none() { return Ok(0); }
+        let a = self.exact_kv.as_mut().unwrap().adapt.as_mut().unwrap();
         a.forwards += 1;
-        if !force && a.forwards % a.interval.max(1) != 0 { return Ok(0); }
-        if !self.residency.get_mut().as_ref().is_some_and(|m| m.supports_graph_capture()) { return Ok(0); }
+        if !force && !a.turn.due(a.forwards, a.interval) { return Ok(0); }
+        self.update_adapt_placement(false).map(|(count, _)| count)
+    }
+
+    /// The caller owns the idle target. A deferred copy must be finished by the enclosing draft operation.
+    fn update_adapt_placement(&mut self, deferred: bool) -> Result<(usize, u64), String> {
         let t0 = std::time::Instant::now();
         self.rt.ctx.synchronize().map_err(|e| e.to_string())?;
         let a = self.exact_kv.as_mut().unwrap().adapt.as_mut().unwrap();
         let mut raw = vec![0u8; a.hits.bytes];
         cuda::memcpy_dtoh(&mut raw, a.hits.ptr).map_err(|e| e.to_string())?;
         cuda::memset_d8(a.hits.ptr, 0, a.hits.bytes).map_err(|e| e.to_string())?;
-        for (k, c) in raw.chunks_exact(4).enumerate() { a.ema[k] = a.ema[k] * a.decay + u32::from_le_bytes(c.try_into().unwrap()) as f64; }
+        let counts = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()) as f64);
+        let mut decay = a.decay;
+        if (a.balance_batch || a.turn.in_reply()) && decay > 0.0 && decay < 1.0 {
+            // Prefill can contribute hundreds of rows per forward; a speculative round has only a few.
+            // Cap historical mass at the steady-state weight of an interval of the current size.
+            let current: f64 = counts.clone().sum();
+            let previous: f64 = a.ema.iter().sum();
+            if current > 0.0 && previous > 0.0 {
+                decay = decay.min((decay / (1.0 - decay)) * current / previous);
+            }
+        }
+        for (score, hits) in a.ema.iter_mut().zip(counts) { *score = *score * decay + hits; }
         a.stats.checks += 1;
+        a.turn.checked();
         let (ema, rank, ratio, margin, maxs) = (a.ema.clone(), a.rank.clone(), a.ratio, a.margin, a.max_swaps);
         let m = self.residency.get_mut().as_ref().unwrap();
         let resident: Vec<bool> = (0..N_LAYERS * N_EXPERTS).map(|k| m.is_resident(k)).collect();
@@ -3106,24 +3385,35 @@ impl Engine {
                 promote.push(c); demote.push(Some(res[j])); i += 1; j += 1;
             }
         }
-        if promote.is_empty() { return Ok(0); }
-        let (n, bytes) = self.residency.get_mut().as_mut().unwrap().alias_swap(&self.rt, &promote, &demote)?;
-        // keep the invariant "aliased = order[..cold]": swap the keys' positions in the order
+        if promote.is_empty() { return Ok((0, 0)); }
+        let manager = self.residency.get_mut().as_mut().unwrap();
+        let transfer = if deferred {
+            manager.begin_alias_swap(&self.rt, &promote, &demote)
+        } else {
+            manager.alias_swap(&self.rt, &promote, &demote)
+        };
+        if !deferred || transfer.is_err() {
+            self.record_adapt_placement(transfer.as_ref().copied().unwrap_or_default());
+        }
+        self.exact_kv.as_mut().unwrap().adapt.as_mut().unwrap().stats.swap_ms += t0.elapsed().as_secs_f64() * 1e3;
+        transfer
+    }
+
+    /// Account for the manager's published table after success, a rollback, or recovery to exact host aliases.
+    fn record_adapt_placement(&mut self, (count, bytes): (usize, u64)) {
+        let manager = self.residency.get_mut().as_ref().unwrap();
+        if !manager.supports_graph_capture() {
+            self.poison_execution();
+            return;
+        }
         let ek = self.exact_kv.as_mut().unwrap();
-        let mut pos = vec![0; N_LAYERS * N_EXPERTS];
-        for (i, &k) in ek.order.iter().enumerate() { pos[k] = i; }
-        let m = self.residency.get_mut().as_ref().unwrap();
-        let mut aliased: Vec<usize> = (0..N_LAYERS * N_EXPERTS).filter(|&k| !m.is_resident(k)).collect();
-        aliased.sort_by_key(|&k| pos[k]);
-        let mut rest: Vec<usize> = (0..N_LAYERS * N_EXPERTS).filter(|&k| m.is_resident(k)).collect();
-        rest.sort_by_key(|&k| pos[k]);
+        let (mut aliased, resident): (Vec<_>, Vec<_>) = ek.order.iter().copied().partition(|&key| !manager.is_resident(key));
         ek.cold = aliased.len();
-        ek.order = aliased.into_iter().chain(rest).collect();
+        aliased.extend(resident);
+        ek.order = aliased;
         let a = ek.adapt.as_mut().unwrap();
-        a.stats.swaps += n as u64;
+        a.stats.swaps += count as u64;
         a.stats.swap_bytes += bytes;
-        a.stats.swap_ms += t0.elapsed().as_secs_f64() * 1e3;
-        Ok(n)
     }
     pub fn exact_kv_state(&self) -> Option<(usize, u64, f64)> { self.exact_kv.as_ref().map(|x| (x.cold, x.events, x.make_room_ms)) }
 
@@ -3139,6 +3429,7 @@ impl Engine {
         let mut want = requests.to_vec();
         let room = (self.kv.cfg.capacity.saturating_sub(self.kv.n)).div_ceil(self.kv.cfg.e).min(self.exact_kv_headroom_now());
         want.extend(std::iter::repeat((fp8_units, 1)).take(room as usize));
+        let Some(limit) = self.kv.elastic.kv_requests_boundary_unit(&want) else { return Ok(false) };
         if self.residency.get_mut().is_none() {
             let ta = std::time::Instant::now();
             let cfg = ResidencyConfig { resident_bytes: 0, max_rows: self.t_max.max(512), mode: ResidencyMode::AliasOnly,
@@ -3159,58 +3450,31 @@ impl Engine {
         if self.exact_kv.as_ref().unwrap().adapt.is_some() && std::env::var("INKLING_EXACT_KV_CHEAP").map_or(true, |v| v != "0")
             && self.exact_kv.as_ref().unwrap().cold > 0
             && self.residency.get_mut().as_ref().is_some_and(|m| m.supports_graph_capture()) {
-            if let Some(ok) = self.exact_kv_make_room_cheap(&want, t0)? { return Ok(ok); }
+            if let Some(ok) = self.exact_kv_make_room_cheap(limit, t0)? { return Ok(ok); }
         }
-        let order = self.exact_kv.as_ref().unwrap().order.clone();
-        let mask = |k: usize| { let mut m = [false; N_LAYERS * N_EXPERTS]; for &x in &order[..k] { m[x] = true; } m };
-        let n = order.len();
-        // fits(k): alias the k coldest, then check the KV requests
-        let mut try_k = |eng: &mut Engine, k: usize| -> Result<bool, String> {
-            if eng.apply_static_cold_offload(&mask(k)).is_err() { return Ok(false); }
-            let reserve = eng.exact_kv_reserve(k);
-            Ok(eng.kv.elastic.kv_requests_fit(&want, reserve))
-        };
-        let mut start = self.exact_kv.as_ref().unwrap().cold;
-        // task spec-full-context-alias: the fit test's reserve depends on k only, so for the automatic alias start the
-        // search at the smallest k that passes it (each try re-copies every resident expert from the host)
-        if self.exact_kv.as_ref().unwrap().auto {
-            start = (start..=n).find(|&k| self.kv.elastic.kv_requests_fit(&want, self.exact_kv_reserve(k))).unwrap_or(n);
-        }
-        let found = if try_k(self, start)? { Some(start) } else {
-            let (mut lo, mut hi) = (start, (start + 16).min(n));
-            let mut ok = false;
-            loop {
-                if try_k(self, hi)? { ok = true; break; }
-                if hi == n { break; }
-                lo = hi; hi = (start + 2 * (hi - start)).min(n);
-            }
-            if !ok { None } else {
-                while hi - lo > 1 { let m = (lo + hi) / 2; if try_k(self, m)? { hi = m } else { lo = m } }
-                Some(hi)
-            }
-        };
+        let ek = self.exact_kv.as_ref().unwrap();
+        let k = self.residency.get_mut().as_ref().unwrap().static_cold_prefix(&self.rt, limit, &ek.order, ek.cold)?;
+        let mut mask = [false; N_LAYERS * N_EXPERTS];
+        for &key in &ek.order[..k] { mask[key] = true; }
+        let (resident, _) = self.apply_static_cold_offload(&mask)?;
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
         let ek = self.exact_kv.as_mut().unwrap();
+        ek.cold = k;
         ek.events += 1;
-        ek.make_room_ms += t0.elapsed().as_secs_f64() * 1e3;
-        match found {
-            Some(k) => {
-                // leave the engine on exactly k (the last try may have been a different k)
-                self.apply_static_cold_offload(&mask(k))?;
-                self.exact_kv.as_mut().unwrap().cold = k;
-                Ok(true)
-            }
-            None => {
-                let k = self.exact_kv.as_ref().unwrap().cold;
-                self.apply_static_cold_offload(&mask(k))?;
-                Ok(false)
-            }
+        ek.make_room_ms += ms;
+        if self.strict_fp8_kv && k > 0 && self.auto_alias_engaged.is_none() {
+            self.auto_alias_engaged = Some((self.kv.n, ms));
         }
+        if std::env::var_os("INKLING_RESIDENCY_TIMING").is_some() {
+            let bytes = self.residency.get_mut().as_ref().unwrap().resident_payload_bytes();
+            eprintln!("exact KV: static placement n={} cold={k} resident={resident} payload_bytes={bytes} elapsed_ms={ms:.1}", self.kv.n);
+        }
+        Ok(true)
     }
 
     /// Task exact-kv-adaptive-alias: the cheap make-room event. Some(true) done, Some(false) does not fit even with
     /// every expert aliased (caller seals), None: the cheap path could not place the residents (caller uses the full one).
-    fn exact_kv_make_room_cheap(&mut self, want: &[(u64, u64)], t0: std::time::Instant) -> Result<Option<bool>, String> {
-        let n = N_LAYERS * N_EXPERTS;
+    fn exact_kv_make_room_cheap(&mut self, limit: u64, t0: std::time::Instant) -> Result<Option<bool>, String> {
         {
             // alias next: the least-scored resident experts (ties: static rank)
             let ek = self.exact_kv.as_mut().unwrap();
@@ -3219,10 +3483,9 @@ impl Engine {
             let c = ek.cold;
             ek.order[c..].sort_by(|&x, &y| ema[x].total_cmp(&ema[y]).then(rank[x].cmp(&rank[y])));
         }
-        let start = self.exact_kv.as_ref().unwrap().cold;
-        let Some(k) = (start..=n).find(|&k| self.kv.elastic.kv_requests_fit(want, self.exact_kv_reserve(k))) else { return Ok(Some(false)) };
-        let Some(limit) = self.kv.elastic.kv_requests_boundary_unit(want) else { return Ok(Some(false)) };
-        let order = self.exact_kv.as_ref().unwrap().order.clone();
+        let ek = self.exact_kv.as_ref().unwrap();
+        let k = self.residency.get_mut().as_ref().unwrap().static_cold_prefix(&self.rt, limit, &ek.order, ek.cold)?;
+        let order = &ek.order;
         let mut mask = [false; N_LAYERS * N_EXPERTS];
         for &x in &order[..k] { mask[x] = true; }
         self.ensure_idle()?;
@@ -3436,9 +3699,14 @@ impl Engine {
     /// Called by Session::new after kv.reset(): release any per-session FarRepair state (hot region,
     /// pinned host FP8 originals, lse_prev, pending async worker) while keeping `fused_auto` armed.
     pub(crate) fn on_session_reset(&mut self) -> Result<(), String> {
+        #[cfg(feature = "joint-fp8")]
+        if self.joint.is_some() {
+            self.drain_and_destroy_graphs()?;
+            self.joint.as_mut().unwrap().reset_views();
+        }
         // task spec-full-context-alias: a new session gives the automatically aliased experts back
         if self.strict_fp8_kv || self.exact_kv.as_ref().is_some_and(|x| x.auto) {
-            if let Err(e) = self.auto_alias_release() { eprintln!("auto alias: release at session reset failed: {e}"); }
+            if let Err(e) = self.reset_chat_placement() { eprintln!("auto alias: release at session reset failed: {e}"); }
         }
         #[cfg(feature = "far-repair")]
         {
@@ -3455,6 +3723,10 @@ impl Engine {
     /// reset lse_prev, truncate captured host FP8 extents beyond current nfar, and reset hot region
     /// when `reset_hot` is true so no stale rows from a rolled-back/diverged branch survive.
     pub(crate) fn on_session_rewind(&mut self, reset_hot: bool) -> Result<(), String> {
+        #[cfg(feature = "joint-fp8")]
+        if reset_hot {
+            if let Some(joint) = self.joint.as_mut() { joint.retain_active_mirrors(&self.kv.kinds[0]); }
+        }
         #[cfg(feature = "far-repair")]
         {
             let nfar = self.kv.kinds[0].log.iter().take_while(|h| h.ext.dtype == ExtentFormat::Nvfp4).count();
@@ -3565,7 +3837,16 @@ impl Engine {
                 let ext = &self.kv.kinds[0].log[(p / e) as usize].ext;
                 let count = (start + rows as u64 - p).min(e - p % e);
                 let mut b = vec![0u8; (count * ext.row_bytes) as usize];
-                cuda::memcpy_dtoh(&mut b, self.rt.arena.ptr + ext.row_off(si as u32, plane as u32, p % e)).map_err(|e| e.to_string())?;
+                if ext.dtype == ExtentFormat::JointFp8 {
+                    let mut packed = vec![0u8; ext.total_bytes() as usize];
+                    cuda::memcpy_dtoh(&mut packed, self.rt.arena.ptr + ext.units.offset).map_err(|e| e.to_string())?;
+                    let raw = crate::kv::joint_kv_store::codec::unpack(&packed)?;
+                    let off = (((2 * si + plane) as u64 * e + p % e) * ext.row_bytes) as usize;
+                    let bytes = b.len();
+                    b.copy_from_slice(&raw[off..off+bytes]);
+                } else {
+                    cuda::memcpy_dtoh(&mut b, self.rt.arena.ptr + ext.row_off(si as u32, plane as u32, p % e)).map_err(|e| e.to_string())?;
+                }
                 planes[plane].extend_from_slice(&b); p += count;
             }
         }
@@ -3617,6 +3898,7 @@ impl Engine {
         self.drain_and_destroy_graphs()?;
         let mode = cfg.mode;
         let manager = ResidencyManager::load_with(&self.rt, cfg, pre)?;
+        self.clear_adapt_history(true)?;
         self.residency_mode = Some(mode);
         *self.residency.get_mut() = Some(manager); // Own backing before any alias publication.
         self.reset_residency_stats();
@@ -3643,6 +3925,7 @@ impl Engine {
         }
         self.drain_and_destroy_graphs()?;
         self.residency.get_mut().as_mut().unwrap().set_mode(&self.rt, mode, bytes)?;
+        if self.residency_mode != Some(mode) { self.clear_adapt_history(true)?; }
         self.residency_mode = Some(mode);
         self.reset_residency_stats();
         Ok(())
@@ -3666,6 +3949,7 @@ impl Engine {
             .as_mut()
             .unwrap()
             .apply_static_cold_offload(&self.rt, cold_mask)?;
+        if self.residency_mode != Some(ResidencyMode::AliasOnly) { self.clear_adapt_history(true)?; }
         self.residency_mode = Some(ResidencyMode::AliasOnly);
         self.reset_residency_stats();
         Ok(out)
@@ -3720,7 +4004,7 @@ impl Engine {
         drop(self.scratch_kv.take());
         let (new_ku, _) = self.rt.elastic.alloc_kv(new_units, 1, &mut NoEviction)?;
         let sbase = self.rt.arena.ptr + new_ku.offset;
-        let new_s = build_scratch(sbase, new_bytes, new_t_max, self.cfg.capacity, &new_swa, &new_conv, self.lean_vram);
+        let (new_s, _) = build_scratch(sbase, new_bytes, new_t_max, self.cfg.capacity, &new_swa, &new_conv, self.lean_vram, None);
         zero_scratch_counters(&new_s, new_t_max)?;
         self.s = new_s;
         self.scratch_kv = Some(new_ku);
@@ -3796,6 +4080,7 @@ impl Engine {
         }
         self.residency.get_mut().take();
         self.residency_mode = None;
+        self.clear_adapt_history(false)?;
         Ok(())
     }
 
@@ -3861,6 +4146,11 @@ impl Engine {
             return Err("GpuReclaim snapshots require attached expert host backing".into());
         }
         self.drain_and_destroy_graphs()?;
+        #[cfg(feature = "joint-fp8")]
+        {
+            self.arm_joint_live_if_needed()?;
+            if self.joint.is_some() { self.seal_joint_document()?; }
+        }
         let before = self.boundary_stats();
         let mut fallback_reason = None;
         let (snapshot, actual_placement) = if policy == SnapshotPolicy::GpuReclaim {
@@ -3931,10 +4221,14 @@ impl Engine {
         let identity = self.image_identity.clone().ok_or("use Engine::new_for_images for persistence")?;
         self.drain_and_destroy_graphs()?;
         let state = self.kv.image_descriptor()?;
-        let spans = (0..state.records()).map(|i| self.kv.image_export_spans(&state,i)).collect::<Result<Vec<_>,_>>()?;
         let mut buffer = vec![0;crate::session_image::STREAM_BUFFER_BYTES];
         let mut read_failed = false;
-        let result = crate::session_image::save(path,identity,tokens,revision,state,&spans,&mut self.kv.mem,&mut read_failed,&mut buffer);
+        let result = if self.kv.kinds[0].log.iter().any(|h| h.ext.dtype == ExtentFormat::JointFp8) {
+            crate::session_image::save_joint(path,identity,tokens,revision,state,&mut self.kv,&mut read_failed,&mut buffer)
+        } else {
+            let spans = (0..state.records()).map(|i| self.kv.image_export_spans(&state,i)).collect::<Result<Vec<_>,_>>()?;
+            crate::session_image::save(path,identity,tokens,revision,state,&spans,&mut self.kv.mem,&mut read_failed,&mut buffer)
+        };
         if read_failed {
             self.poison_execution();
             if self.rt.ctx.synchronize().is_err() { self.image_quarantine = Some((None,buffer)); }
@@ -3954,24 +4248,51 @@ impl Engine {
         }
         let mut owner = self.kv.image_import_begin(image.state().clone())?;
         self.drain_and_destroy_graphs()?;
+        #[cfg(feature = "joint-fp8")]
+        let pressure = self.joint_image_has_pressure(image.state());
+        #[cfg(feature = "joint-fp8")]
+        let use_sidecar = self.open_joint_image(&mut image, path, pressure)?;
         let before = self.boundary_stats();
         let mut buffer = vec![0;crate::session_image::STREAM_BUFFER_BYTES];
         self.image_loading = true;
         let result = (|| {
             while owner.allocated() < owner.desc.extents.len() {
                 let mut policy = self.residency.borrow().as_ref().map(|m|m.eviction_policy());
-                let moves = self.kv.image_allocate_next(&mut owner,
-                    policy.as_mut().map(|p|p as &mut dyn EvictionPolicy).unwrap_or(&mut NoEviction))?;
+                let mut no_eviction = NoEviction;
+                let policy = policy.as_mut().map(|p| p as &mut dyn EvictionPolicy).unwrap_or(&mut no_eviction);
+                #[cfg(feature = "joint-fp8")]
+                let packed = if use_sidecar { image.joint_payload(owner.allocated()) } else { None };
+                #[cfg(feature = "joint-fp8")]
+                let moves = self.kv.image_allocate_next_with_joint(&mut owner, packed.as_ref(), policy)?;
+                #[cfg(not(feature = "joint-fp8"))]
+                let moves = self.kv.image_allocate_next(&mut owner, policy)?;
                 self.apply_residency_boundary(&[moves])?;
+                #[cfg(feature = "joint-fp8")]
+                if let Some(payload) = packed { image.upload_joint(&mut self.kv, &owner, payload)?; }
                 self.record_far_peak();
             }
             self.kv.image_zero_unwritten(&owner)?;
             for i in 0..owner.desc.records() {
+                #[cfg(feature = "joint-fp8")]
+                if use_sidecar {
+                    image.load_import_record(&mut self.kv, &owner, i, &mut buffer)?;
+                    continue;
+                }
                 let spans = self.kv.image_import_spans(&owner,i)?;
                 image.load_record(i,&spans,&mut self.kv.mem,&mut buffer)?;
             }
             self.rt.ctx.synchronize().map_err(|e|e.to_string())?;
             self.kv.image_publish(&mut owner)?;
+            #[cfg(feature = "joint-fp8")]
+            if pressure { self.kv.joint_skip_imported_raw(joint_serving::NEAR_EXTENTS); }
+            #[cfg(feature = "joint-checkpoint")]
+            if let (Some(store), Some(root)) = (self.joint_idle.as_mut(), image.immutable_store_root()) {
+                if std::fs::canonicalize(root).ok().as_deref() == Some(store.root()) {
+                    for (index, object) in image.imported_immutable() {
+                        store.adopt_imported(&self.kv, index, object)?;
+                    }
+                }
+            }
             // Internal head reconstruction is allowed while public Session calls stay gated.
             let next = if self.kv.n>0 {self.head_logits()?} else {0};
             self.rt.ctx.synchronize().map_err(|e|e.to_string())?;
@@ -3982,6 +4303,16 @@ impl Engine {
                 self.image_loading = false;
                 let delta = self.boundary_stats().since(before);
                 let mut receipt = image.receipt();
+                #[cfg(feature = "joint-fp8")]
+                if pressure {
+                    eprintln!("JOINT_IMAGE n={} manifest={} index={} extents={} encoded_bytes={} allocated_bytes={} raw_bytes={} misses={}",
+                        self.kv.n, receipt.manifest_sha256, use_sidecar, receipt.joint_sidecar_extents,
+                        receipt.joint_sidecar_encoded_bytes, receipt.joint_sidecar_allocated_bytes,
+                        receipt.joint_sidecar_raw_equivalent_bytes, receipt.joint_sidecar_misses);
+                    if !use_sidecar && !image.is_checkpoint() {
+                        self.spawn_joint_sidecar_build(path, image.state().extents.len());
+                    }
+                }
                 receipt.head_recomputations = u64::from(self.kv.n>0);
                 receipt.slots_moved = delta.slots_moved;
                 receipt.experts_evicted = delta.experts_evicted;
@@ -4037,13 +4368,24 @@ impl Engine {
     }
     /// Task exact-kv-adaptive-alias: count this visit's routed experts (exact mode with the adaptive set only).
     fn count_expert_hits(&self, layer: usize, t: usize) -> Result<(), String> {
+        #[cfg(feature = "placement-bench")]
+        if let Some(trace) = &self.route_traffic {
+            trace.borrow_mut().visit(layer, t, self.s.ids, self.stream())?;
+        }
+        #[cfg(feature = "placement-bench")]
+        if let Some(hits) = &self.document_hits {
+            self.record_router_counts(hits.ptr, layer, t)?;
+        }
         if let Some(p) = self.exact_hits_ptr() {
+            self.record_router_counts(p, layer, t)?;
+        }
+        Ok(())
+    }
+    fn record_router_counts(&self, p:u64, layer:usize, t:usize) -> Result<(),String> {
             let n = (8 * t) as i32;
             let l = layer as i32;
             launch_small!(self.k.expert_hits, Dim::new(((8 * t).div_ceil(256).min(64) as u32, 1, 1), 256, 0), self.stream(); self.s.ids, n, l, p)
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
+                .map_err(|e| e.to_string())
     }
     fn prepare_expert_residency(&self, layer: usize, ids: u64, rows: usize) -> Result<(), String> {
         // This borrow ends here, before another probe or expert kernel is called.
@@ -4428,6 +4770,15 @@ impl Engine {
             self.check_vram_margin()?;
         }
         let use_graph = self.execution_graph_policy(probe.is_some())?;
+        #[cfg(feature = "joint-checkpoint")]
+        self.checkpoint_append_pressure(t as u64)?;
+        #[cfg(feature = "joint-fp8")]
+        self.arm_joint_live_if_needed()?;
+        #[cfg(feature = "joint-fp8")]
+        let use_graph = if self.joint.is_some() {
+            self.prepare_joint_forward(t)?;
+            use_graph && !self.joint.as_ref().unwrap().wide_active
+        } else { use_graph };
         let hp1 = std::time::Instant::now();
         if self.exact_kv.as_ref().is_some_and(|x| x.adapt.is_some()) { self.exact_kv_adapt_check(false)?; }
         if self.far_global_kv.is_some() { self.seal_far_history(t as u64, pol)?; }
@@ -4453,15 +4804,29 @@ impl Engine {
         if let Err(e) = self.apply_residency_boundary(&moves) {
             return Err(self.abort_append(e));
         }
+        #[cfg(feature = "joint-fp8")]
+        if self.joint.as_ref().is_some_and(|j| j.wide_active) {
+            if let Err(e) = self.publish_joint_wide_table() { return Err(self.abort_append(e)); }
+        }
         self.host_add(0, h0);
         let hp2 = std::time::Instant::now();
         let n0 = self.kv.n;
+        #[cfg(feature = "placement-bench")]
+        if let Some(trace) = &self.route_traffic {
+            let result = trace.borrow_mut().begin(n0, ids, self.residency.borrow().as_ref());
+            if let Err(e) = result { return Err(self.abort_append(e)); }
+        }
         let r = if use_graph {
             self.forward_graph(ids, n0, logit_rows, features)
         } else {
             self.forward_inner(ids, n0, logit_rows, probe, false, features)
         };
         let output = match r { Ok(output) => output, Err(e) => return Err(self.abort_append(e)) };
+        #[cfg(feature = "placement-bench")]
+        if let Some(trace) = &self.route_traffic {
+            let result = trace.borrow_mut().finish();
+            if let Err(e) = result { return Err(self.abort_append(e)); }
+        }
         let oracle_ready = self.oracle.borrow().as_ref().map(|o| o.ready()).unwrap_or(Ok(()));
         if let Err(e) = oracle_ready { return Err(self.abort_append(e)); }
         let hp3 = std::time::Instant::now();
@@ -4473,6 +4838,9 @@ impl Engine {
             return Err(self.abort_append(format!("commit failed: {e}; Engine poisoned")));
         }
         // Infallible logical publication, after the fallible device/ring commit succeeded.
+        if let Some(a) = self.exact_kv.as_mut().and_then(|x| x.adapt.as_mut()) {
+            a.turn.committed();
+        }
         if let Some(oracle) = self.oracle.get_mut().as_mut() { oracle.publish(); }
         if let Some(far) = self.far_global_kv.as_mut() {
             far.stats.last_query_start = n0;
@@ -4529,6 +4897,32 @@ impl Engine {
     /// (measured best at 262k and ~950k, multirow-scan-kernel), a multiple of the kernel's stage, and few enough
     /// partials for the a_part / a_gpart scratch sized for 24 columns per 1024 keys of capacity.
     /// Partial-scratch capacities of the scan (a_part rows of 130 floats, a_gpart rows), as scanm_chunk sizes them.
+    fn single_wide_scan(&self, n0: u64, t: usize, wide_verify: bool) -> Option<(ScanMK, usize)> {
+        if !wide_verify || !scan16_one() { return None; }
+        let km = self.k.a_scanm_u.iter().find(|k| 8 * k.nt >= 3 * t).copied()?;
+        let ch = self.scanm_chunk(n0 as usize + 8, 8, 64);
+        let keys = n0 as usize + t;
+        let (pc, gc) = self.scanm_caps();
+        (ch == self.scanm_chunk(n0 as usize + 16, 8, 64)
+            && keys.div_ceil(ch) * 3 * t <= pc
+            && keys.div_ceil(ch).div_ceil(32) * 3 * t <= gc).then_some((km, ch))
+    }
+
+    fn ordinary_verify_scan(&self, t: usize, short: bool) -> Option<ScanMK> {
+        let pick = if short { self.k.a_scanm_short.iter().find(|k| 8 * k.nt >= 3 * t) } else { None };
+        pick.or_else(|| self.k.a_scanm.iter().find(|k| 8 * k.nt >= 3 * t)).copied()
+    }
+
+    fn launch_verify_scan(&self, km: ScanMK, x: AttnExt, q: u64, bias: u64, p0: i32, nq: i32,
+        chunk: i32, partials: u64, nchunks: u32) -> Result<(), String> {
+        #[cfg(feature = "joint-fp8")]
+        if let Some(joint) = self.joint.as_ref().filter(|j| j.use_packed) {
+            return joint.scan.launch(km.nt, km.sk, km.threads, km.smem, x, q, bias, p0, nq,
+                chunk, partials, nchunks, self.stream());
+        }
+        launch!(km.f, Dim { grid: (8,nchunks,1), block: (km.threads,1,1), smem: km.smem }, self.stream();
+            x, q, bias, p0, nq, chunk, partials).map_err(|e| e.to_string())
+    }
     fn scanm_caps(&self) -> (usize, usize) {
         let cap = part_keys(self.cfg.capacity);
         ((cap.div_ceil(1024) + 1) * 24, (cap.div_ceil(1024 * 32) + 1) * 24)
@@ -4869,6 +5263,10 @@ impl Engine {
             }
             let ext = self.kv.kinds[0].log[i].ext.clone();
             let rows = (n - i as u64 * e).min(e);
+            if ext.dtype == ExtentFormat::JointFp8 {
+                eat(&self.kv.joint_raw_extent(i)?);
+                continue;
+            }
             for s in 0..ext.streams {
                 for kv in 0..2 {
                     let mut b = vec![0u8; (rows * ext.row_bytes) as usize];
@@ -5522,6 +5920,8 @@ impl Engine {
             } else {
                 let kind = &self.kv.kinds[0];
                 let tbl = self.rt.arena.ptr + kind.table_off + 16 + 16 * kind.rings.len() as u64;
+                #[cfg(feature = "joint-fp8")]
+                let tbl = self.joint.as_ref().filter(|j| j.wide_active).map_or(tbl, |j| j.table_ptr());
                 (AttnExt { base: tbl, dtype: tbl + 8 * self.kv.cfg.max_extents(), e: self.cfg.e as i32, stream: vis.stream as i32, s: 8 },
                     self.kv.kinds[0].log.len() as u64 * self.cfg.e)
             };
@@ -5530,16 +5930,8 @@ impl Engine {
                 // task copy-chain-15: one u-family launch (n4u / n5u / n6u) for a 9..16-row step, with the chunk an 8-row
                 // step uses at n0 (and at n0 + 8: else the per-group scan below), so every row is bit-equal to the n3u scan
                 // of 8-row steps (same template, stage size and chunk partition; columns independent)
-                let wide_verify = (DEFAULT_DECODE_ROWS + 1..=self.decode_family_rows).contains(&t);
-                let one = if wide_verify && scan16_one() {
-                    let km = self.k.a_scanm_u.iter().find(|k| 8 * k.nt >= 3 * t).copied();
-                    let ch = self.scanm_chunk(n0 as usize + 8, 8, 64);
-                    let keys = n0 as usize + t;
-                    let (pc, gc) = self.scanm_caps();
-                    let fits = ch == self.scanm_chunk(n0 as usize + 16, 8, 64) && keys.div_ceil(ch) * 3 * t <= pc
-                        && keys.div_ceil(ch).div_ceil(32) * 3 * t <= gc;
-                    km.filter(|_| fits).map(|km| (km, ch))
-                } else { None };
+                let wide_verify = wide_scan_rows(t);
+                let one = self.single_wide_scan(n0, t, wide_verify);
                 if let Some((km, ch)) = one {
                     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -5553,8 +5945,7 @@ impl Engine {
                     let nchunks = (keys - 1) / ch + 1;
                     let ch_ = ch as i32;
                     crate::cuda::prof::hint(keys as u64 * 2048);
-                    launch!(km.f, Dim { grid: (8, nchunks as u32, 1), block: (km.threads, 1, 1), smem: km.smem }, self.stream();
-                            x, s.q, s.a_bias, p0, nq, ch_, s.a_part).map_err(|e| e.to_string())?;
+                    self.launch_verify_scan(km, x, s.q, s.a_bias, p0, nq, ch_, s.a_part, nchunks as u32)?;
                     let ng = nchunks.div_ceil(32) as u32;
                     if small_pdl_now() {
                         launch_pdl!(self.k.a_group, Dim { grid: (ng, t as u32, 24), block: (128, 1, 1), smem: 0 }, self.stream(); s.a_part, nq, p0, ch_, s.a_gpart)
@@ -5595,8 +5986,7 @@ impl Engine {
                         let (qq, bb) = (s.q + off(3072 * 2), s.a_bias + off(24 * 1024 * 2));
                         let (gt, sk_, co, ls, o) = (s.gate + off(3072 * 2), s.sink + off(24 * 2), s.core + off(3072 * 2), s.lse + off(24 * 4), s.o + off(3072 * 4));
                         crate::cuda::prof::hint(keys as u64 * 2048);
-                        launch!(km.f, Dim { grid: (8, nchunks as u32, 1), block: (km.threads, 1, 1), smem: km.smem }, self.stream();
-                                x, qq, bb, p0, nq, ch_, s.a_part).map_err(|e| e.to_string())?;
+                        self.launch_verify_scan(km, x, qq, bb, p0, nq, ch_, s.a_part, nchunks as u32)?;
                         let ng = nchunks.div_ceil(32) as u32;
                         if small_pdl_now() {
                             launch_pdl!(self.k.a_group, Dim { grid: (ng, tg as u32, 24), block: (128, 1, 1), smem: 0 }, self.stream(); s.a_part, nq, p0, ch_, s.a_gpart)
@@ -5623,8 +6013,7 @@ impl Engine {
                 // per key; mscan 262k 10 rows 0.372 vs n4 0.442 ms, 12 rows 0.415 vs n6t3 0.466); longer contexts keep
                 // n4 / n6t3, which are bus-bound there after the edge fixes (~950k: 1.190 / 1.215 vs 1.229 / 1.257)
                 let short = (n0 as usize + t) <= 524_288 && (9..=13).contains(&t);
-                let pick = if short { self.k.a_scanm_short.iter().find(|k| 8 * k.nt >= 3 * t) } else { None };
-                if let Some(km) = pick.or_else(|| self.k.a_scanm.iter().find(|k| 8 * k.nt >= 3 * t)).copied() {
+                if let Some(km) = self.ordinary_verify_scan(t, short) {
                     let (p0, nq) = (n0 as i32, t as i32);
                     if !bias_fused {
                         launch!(self.k.a_bias, Dim::new((t as u32, 24, 1), 256, 0), self.stream(); s.rq, lw.rel_proj, s.a_bias).map_err(|e| e.to_string())?;
@@ -5639,8 +6028,7 @@ impl Engine {
                     let fused = false;
                     if !fused {
                     crate::cuda::prof::hint(keys as u64 * 2048);
-                    launch!(km.f, Dim { grid: (8, nchunks as u32, 1), block: (km.threads, 1, 1), smem: km.smem }, self.stream();
-                            x, s.q, s.a_bias, p0, nq, ch_, s.a_part).map_err(|e| e.to_string())?;
+                    self.launch_verify_scan(km, x, s.q, s.a_bias, p0, nq, ch_, s.a_part, nchunks as u32)?;
                     }
                     let ng = nchunks.div_ceil(32) as u32;
                     if small_pdl_now() {
@@ -6151,9 +6539,115 @@ mod tail_stage_tests {
     use super::*;
     use crate::kv::slot_runs;
 
+    #[test]
+    fn fixed_visit_scratch_preserves_every_simultaneous_range() {
+        let cfg = storage_config(Dtype::Fp8, 512);
+        let (_, swa, conv) = target_state_layout(&cfg, Dtype::Fp8);
+        let base = 0x1000_0000;
+        let ordinary_bytes = scratch_bytes_for(512, cfg.capacity, &swa, &conv, true);
+        let reuse = VisitScratchReuse::for_rows(512, VisitPhases::Off);
+        assert_eq!(ordinary_bytes, 480_274_944);
+        assert_eq!(reuse.saved_bytes(), 63_872_768);
+        let candidate_bytes = ordinary_bytes - reuse.saved_bytes();
+        let (stock, _) = build_scratch(base, ordinary_bytes, 512, cfg.capacity, &swa, &conv, true, None);
+        let (shared, _) = build_scratch(base, candidate_bytes, 512, cfg.capacity, &swa, &conv, true, Some(&reuse));
+        let layout = |s: &Scratch| [
+            (s.gu, reuse.moe_bytes[0]), (s.down, reuse.moe_bytes[1]),
+            (s.qc1, reuse.moe_bytes[2]), (s.qs1, reuse.moe_bytes[3]),
+            (s.qc2, reuse.moe_bytes[4]), (s.qs2, reuse.moe_bytes[5]),
+        ];
+        let disjoint = |mut ranges: Vec<(u64, usize)>| {
+            ranges.sort_unstable();
+            assert!(ranges.iter().all(|(start, _)| start % 256 == 0));
+            assert!(ranges.windows(2).all(|r| r[0].0 + r[0].1 as u64 <= r[1].0));
+        };
+        let partial = global_partial_bytes(cfg.capacity);
+        let prefill = 8 * (3 * (512 + 8) + 128) * 3 * 130 * 4;
+        let mut stock_ranges = layout(&stock).to_vec();
+        stock_ranges.extend([(stock.la_part, reuse.local_bytes), (stock.a_part, partial), (stock.a_pscr, prefill)]);
+        disjoint(stock_ranges);
+        disjoint(layout(&shared).to_vec());
+        assert!(layout(&shared).iter().all(|(p,n)| *p >= shared.a_part && *p + *n as u64 <= shared.a_part + partial as u64));
+        assert_eq!(shared.la_part, shared.a_part);
+        // Wide attention needs both ranges at once. Group reduction and local synchronization
+        // counters have their own locations and survive the visit workspace being overwritten.
+        disjoint(vec![(shared.a_part, partial), (shared.a_pscr, prefill),
+                      (shared.a_gpart, (32 + 1) * 8 * 24 * 130 * 4), (shared.la_ctr, LA_GROUPS * 8 * 4)]);
+        // End-to-end pointer delta checks agreement between the reservation and Bump.
+        assert_eq!(stock.am_ctr - shared.am_ctr, reuse.saved_bytes());
+        assert!(shared.am_ctr + ((LOGIT_ROWS + 1) * 4) as u64 <= base + candidate_bytes);
+    }
+
     fn storage_config(global: Dtype, t_max: u32) -> EngineConfig {
         EngineConfig { snapshot: PathBuf::new(), arena_bytes: 28000 * MIB, kv: global,
             e: 4096, capacity: MODEL_CONTEXT_TOKENS, t_max, expert_layers: Vec::new(), host_snap_bytes: 0 }
+    }
+
+    #[test]
+    fn phase_scratch_covers_padded_shapes_and_live_ranges() {
+        fn disjoint(mut ranges: Vec<(u64, usize)>) {
+            ranges.retain(|r| r.1 != 0);
+            ranges.sort_unstable();
+            assert!(ranges.iter().all(|&(p, _)| p % 256 == 0));
+            assert!(ranges.windows(2).all(|r| r[0].0 + r[0].1 as u64 <= r[1].0));
+        }
+        let cfg = storage_config(Dtype::Fp8, 512);
+        let (_, swa, conv) = target_state_layout(&cfg, Dtype::Fp8);
+        let ordinary = scratch_bytes_for(512, cfg.capacity, &swa, &conv, true);
+        let base = 0x5000_0000;
+        let (stock, _) = build_scratch(base, ordinary, 512, cfg.capacity, &swa, &conv, true, None);
+        let t = 512 + 8;
+        let td = t * D;
+        let partial = global_partial_bytes(cfg.capacity);
+        let prefill = 8 * (3 * t + 128) * 3 * 130 * 4;
+        for (phases, extra, reserved) in [(VisitPhases::Controller, 57_574_400, 358_827_776),
+                                          (VisitPhases::Full, 77_475_840, 338_926_336)] {
+            let layout = VisitScratchReuse::for_rows(512, phases);
+            let (_, sizing) = build_scratch(0, ordinary, 512, cfg.capacity, &swa, &conv, true, Some(&layout));
+            assert_eq!(sizing, extra);
+            assert_eq!(ordinary - layout.saved_bytes() - extra, reserved);
+            let (s, bound) = build_scratch(base, reserved, 512, cfg.capacity, &swa, &conv, true, Some(&layout));
+            assert_eq!(bound, sizing);
+            assert_eq!(stock.am_ctr - s.am_ctr, ordinary - reserved);
+            assert!(s.am_ctr + ((LOGIT_ROWS + 1) * 4) as u64 <= base + reserved);
+
+            let ctl = [(s.inputs[0], 3*td*4), (s.inputs[1], 3*td*4), (s.xs, 3*td*2),
+                       (s.pair, 2*td*2), (s.hidden, t*64*2), (s.g, td*4), (s.f, td*4),
+                       (s.blend, td*4), (s.embed_rows, td*2)];
+            let pp = [(s.qraw, t*3072*2), (s.rraw, t*384*2), (s.kdyn, t*32*2), (s.vdyn, t*32*2),
+                      (s.yk, t*KVW*2), (s.yv, t*KVW*2), (s.k, t*KVW*2), (s.v, t*KVW*2),
+                      (s.attn_out, td*2), (s.mix, td*4), (s.mlp_in, td*2), (s.y, td*2)];
+            assert!(ctl.iter().all(|&(p,n)| p >= s.a_part + layout.moe_span() && p + n as u64 <= s.a_part + partial as u64));
+            if phases == VisitPhases::Full {
+                assert!(pp.iter().all(|&(p,n)| p >= s.a_pscr && p + n as u64 <= s.a_pscr + prefill as u64));
+            } else {
+                let mut dedicated = pp.to_vec();
+                dedicated.push((s.a_pscr, prefill));
+                disjoint(dedicated);
+            }
+            // The controller, projection, blend, MoE, and post-MoE slices can all
+            // be accounted for independently, including down while next_buf is written.
+            let mut visits = ctl.to_vec();
+            visits.extend(pp);
+            visits.extend([s.gu,s.down,s.qc1,s.qs1,s.qc2,s.qs2].into_iter().zip(layout.moe_bytes));
+            disjoint(visits);
+            assert_eq!(s.la_part, s.a_part);
+            assert!(layout.local_bytes as u64 <= layout.moe_span());
+
+            // Both complete scan workspaces alongside scan operands, residual/message
+            // state, persistent route/counter words, private tails and public outputs.
+            let mut scan = vec![(s.a_part, partial), (s.a_pscr, prefill), (s.a_bias, t*H*1024*2),
+                (s.a_gpart, (part_keys(cfg.capacity).div_ceil(1024*32)+1)*8*24*130*4),
+                (s.q,t*3072*2), (s.rq,t*384*2), (s.gate,t*3072*2), (s.sink,t*24*2), (s.o,t*3072*4),
+                (s.core,t*3072*2), (s.lse,t*24*4), (s.messages,4*td*4), (s.dests,td*4),
+                (s.stage_swa,swa.tail_bytes), (s.work_swa,swa.work_bytes),
+                (s.stage_conv,conv.tail_bytes), (s.work_conv,conv.work_bytes), (s.stage_head,td*2),
+                (s.logits,LOGIT_ROWS*VOCAB*4), (s.ids,t*8*4), (s.route_hist,48*8*4+ROUTE_HIST_M_BYTES),
+                (s.counters,4*(t+64)), (s.ctr_m,4*BLEND_M_ROWS*4), (s.la_ctr,LA_GROUPS*8*4)];
+            assert_eq!(s.blocks.len(), 12);
+            scan.extend(s.blocks.iter().map(|&p| (p, td*2)));
+            disjoint(scan);
+        }
     }
 
     #[test]

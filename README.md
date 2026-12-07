@@ -14,52 +14,52 @@ measured on this card.
   the device code is compiled ahead of time by `nvcc` for `sm_120a` and embedded in the binary.
 - The unit of state is a **session** (token log, global KV, sliding-window KV, conv state) that stays resident on the
   GPU. A request is a diff against it, so nothing is prefilled twice. Batch size is one by design.
-- 1M tokens fit beside the 18.8 GiB of weights: keys and values stay FP8 for the whole session, and when the card
-  fills the coldest experts are read from pinned host memory instead. A faster option (`--fast-kv`) stores far-away
-  values as 4-bit NVFP4 at a small, measured quality cost.
+- 1M tokens fit beside the 18.8 GiB of weights: keys and values stay FP8 for the whole session. Past 700,000 rows
+  the far ones are kept in a lossless packed format (same tokens out, fewer bytes on the card), and what still does
+  not fit is covered by reading the coldest experts from pinned host memory.
 - Speculative decoding with **exact** verification: a drafter proposes a few tokens, one multi-row step of the real
   model verifies them, and the output distribution is the model's own. Two drafters (DFlash 2, the default, and the
   checkpoint's own DSpark head) plus a copy proposal that reuses text already in the session.
 
 ## Where it stands (measured on this card)
 
-Single sequence, T = 1, tok/s.
+Single sequence, T = 1. The default configuration: FP8 keys and values for the whole session (losslessly packed
+at long context), BF16 attention projections, FP8 output layer, DFlash 2 as the drafter with copy proposals, every
+proposed token verified exactly. Each number is the first reply from a freshly restored session, so nothing can be
+copied from an earlier answer to the same prompt; three seeds × eight kinds of English text.
 
-**The default configuration** (since 2026-12-04): FP8 keys and values throughout, FP8 output layer, DFlash 2 at
-width 3, copy chains of 7 with a 15-token streak. Mean over eight kinds of English text, including ones that quote,
-extract from and edit text already in the session:
+| context | tok/s, mean of replies | tok/s, pooled | time to first token |
+|---|---:|---:|---:|
+| ~4k | 438.5 | 409.1 | 521 ms |
+| ~240k | 361.0 | 325.6 | 311 ms |
+| ~966k | 197.5 | 183.7 | 1,113 ms |
+| ~1.046M | 169.6 | 151.9 | 1,275 ms |
 
-| context | default (width 3) | width 5 |
+"Mean" weights every reply equally; "pooled" is all tokens divided by all decode time. The draft width is chosen by
+context length: 3 below 700,000 rows, 5 at or above (`--width N` overrides it). Run-to-run spread at the two long
+contexts is several percent.
+
+**Against vLLM** on the same inputs: the same checkpoint on the same card, vLLM with its own DSpark speculative
+decoding, four kinds of text (code, chat, prose, reasoning) × three seeds. These four are a subset of the eight above,
+so compare within this table only.
+
+| context | this engine | vLLM |
 |---|---:|---:|
-| ~4k | 488.5 | 428.2 |
-| ~240k | 340.8 | 337.4 |
-| ~966k | 170.2 | 177.3 |
-| ~1.046M | 141.0 | 148.8 |
+| ~4k | 347.6 | 264.8 |
+| ~240k | 287.5 | 215.1 |
+| ~1M | runs (see above) | does not fit |
 
-**Against vLLM**, on four kinds of text without copy-heavy prompts (measured 2026-12-01, before the default changed;
-at ~966k these rows used NVFP4 far values, today's `--fast-kv`). "Plain" is without speculation; the speculative
-columns are ranges over the four kinds (chat is the slowest, code or reasoning the fastest), three seeds, best of
-width 3 / 5 per kind. vLLM is the same checkpoint on the same card with its own DSpark. The two tables use different
-prompt sets and are not comparable with each other.
+The vLLM numbers are the best we could achieve locally; expert tuning may do better.
 
-| context | plain | + DSpark | + DFlash 2 | vLLM plain | vLLM + DSpark |
-|---|---:|---:|---:|---:|---:|
-| 4k | 241.1 | 310.7 – 411.7 | 319.6 – 439.1 | 172.0 | 212.6 – 308.3 |
-| 32k | 218.7 | 266.4 – 382.7 | 317.3 – 437.0 | 166.7 | 197.3 – 305.3 |
-| 240k | 155.9 | 226.1 – 278.6 | 269.0 – 346.1 | 121.4 | 153.5 – 253.2 |
-| ~966k | 87.2 | 139.2 – 204.2 | 161.4 – 252.3 | does not fit | does not fit |
-
-- The maximum context is 1,048,576 tokens, with a drafter loaded.
+- The maximum context is 1,048,576 tokens, with the drafter loaded.
 - Replies that repeat text from the session (quoting, extracting, editing code) are the fastest, because copied
-  tokens are verified 16 rows at a time: code-edit answers reach about 1,000 tok/s at ~3k of context.
-- DFlash 2 at width 3 has the best mean, not the best number everywhere: DSpark is faster on 12 of the 32
-  text × context cells of the first table (summaries at every length). `--drafter dspark` selects it.
+  tokens are verified 16 rows at a time.
 - Prefill: 262k tokens in 32.0 s, 1,048,000 tokens in 247.4 s.
 - Process start to ready: about 2 s (warm page cache).
-- Quality at ~950k tokens, as KL of the next-token distribution relative to the noise floor (what a one-ulp
-  perturbation of the embeddings produces; two correct implementations never agree better than 1.0x). The default's
-  KV is exact; its FP8 output layer adds **0.009x** the floor (5 of 3,072 top-1 changes), and `--target-head bf16`
-  matches the reference byte for byte. `--fast-kv` is at **1.21 – 1.24x**.
+- Quality: the KV and the projections are exact, and the packed format returns the same tokens as with it off. The
+  FP8 output layer is the one approximation in the default: at ~950k tokens it adds **0.009x** the noise floor in KL
+  of the next-token distribution (the floor is what a one-ulp perturbation of the embeddings produces; two correct
+  implementations never agree better than 1.0x). `--target-head bf16` removes it.
 
 How these numbers were taken, what each optimization contributed and what was tried and rejected:
 [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md).
@@ -71,8 +71,8 @@ accepted copy.
 
 ```mermaid
 flowchart TD
-    S([Round starts]) --> M{"Tail of the session log repeats an earlier place (>= 8 tokens)<br/>and more than 3 tokens follow it there?"}
-    M -- no --> D["DFlash 2 drafts a chain of 3"]
+    S([Round starts]) --> M{"Tail of the session log repeats an earlier place (>= 8 tokens)<br/>and more tokens follow it there than the drafter would propose?"}
+    M -- no --> D["DFlash 2 drafts a chain of 3<br/>(5 at or above 700,000 rows of context)"]
     M -- yes --> K{"Previous round was a copy from the same place,<br/>fully accepted, and >= 15 tokens are left to copy?"}
     K -- no --> C7["Copy up to 7 tokens<br/>8 verify rows"]
     K -- yes --> C15["Copy 15 tokens<br/>16 verify rows"]
@@ -120,8 +120,11 @@ bash chat/run.sh                                     # desktop window (PySide6) 
   scripts start the engine with DSpark, from the checkpoint's own `mtp.safetensors`, and say so.
 - `--drafter dflash2|dspark|alternate|none` and `--width N` choose the drafter and chain width; `--copy 0` turns the
   copy proposal off. Replies do not depend on these switches, only the speed does.
-- `--fast-kv` stores far values as NVFP4 under memory pressure (faster near 1M, 1.21 – 1.24x the noise floor);
-  `--target-head bf16` uses the original output layer.
+- `--target-head bf16` uses the original output layer. `--fast-kv` stores far values as 4-bit NVFP4 under memory
+  pressure instead of the lossless packed format; it is lossy (1.21 – 1.24x the noise floor).
+- A long session image mounted for the first time is served unpacked while a background thread writes its packed
+  sidecar (about 100 s and 13.8 GB of disk for ~950k tokens); later mounts use it. `INKLING_JOINT_FP8=0` turns the
+  packed format off.
 - Benchmarks: `target/release/examples/dspark_loop --help` (decode, with and without speculation) and
   `verify_rows` (cost of a verify step by row count). Start GPU jobs through `scripts/gpu-run`, see below.
 - More: [chat/README.md](chat/README.md).

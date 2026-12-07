@@ -13,6 +13,12 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "placement-bench")]
+#[path = "placement_bench_arena.rs"]
+pub(crate) mod placement_bench;
+
+#[path = "joint_kv_store/lease.rs"]
+pub(crate) mod joint_lease;
 
 pub const ALIGN: u64 = 256;
 pub const MIB: u64 = 1 << 20;
@@ -275,6 +281,21 @@ impl Elastic {
     pub fn resident(&self) -> Vec<(SlotId, Owner)> {
         let s = self.st.lock().unwrap();
         s.allocs.iter().map(|(&u, &(n, o))| (SlotId { unit: u, units: n }, o)).collect()
+    }
+
+    /// Physical one-unit slots that first-fit can lease below a planned KV boundary after
+    /// the caller returns its own pool. Other owners and live KV reservations stay in place.
+    pub(crate) fn slots_after_release(&self, limit: u64, leases: impl Iterator<Item=(SlotId, Owner)>) -> Result<Vec<u32>,String> {
+        let s = self.st.lock().unwrap();
+        let mut occupied = s.slot_used.clone();
+        for (id, owner) in leases {
+            if s.allocs.get(&id.unit) != Some(&(id.units,owner)) {
+                return Err("static placement forecast: slot owner changed".into());
+            }
+            occupied[id.unit as usize..(id.unit+id.units) as usize].fill(false);
+        }
+        let below = s.units_below(s.boundary()).min(limit as usize);
+        Ok((0..below).filter(|&i| !occupied[i]).map(|i| i as u32).collect())
     }
 
     /// Pure first-fit forecast, including fragmentation and the current physical boundary.

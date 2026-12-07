@@ -11,7 +11,7 @@ description = "Inkling 2 Mini serving process (slice 1: process shape - arena, l
 # file therefore pins nothing but this crate, and the build needs no network.
 [features]
 # task multirow-scan-kernel: on by default for 1..16-row steps (INKLING_SCANM=0 restores scanC)
-default = ["multirow-scan"]
+default = ["multirow-scan", "joint-fp8-prefill"]
 # Experiment only (task far-repair-native-1m): exact FP8 repair of NVFP4-selected far keys.
 far-repair = []
 # Experiment only (task prefill-far-4bit): far keys read in 4-bit form with fp4/fp8 MMA in prefill.
@@ -20,8 +20,17 @@ prefill-far4 = []
 offload-drop = ["far-repair"]
 # task multirow-scan-kernel: the scanm global decode / verify scan for 1..16 rows (INKLING_SCANM overrides)
 multirow-scan = []
+# Separate, original-FP8 lossless far-reader cubins; runtime activation is explicit.
+joint-fp8 = ["multirow-scan"]
+# One-term far prefill reader. In the default build (task joint-kv-default): the lossless joint K+V far KV
+# engages at >= 700,000 rows with cold experts to repay; INKLING_JOINT_FP8=0 turns it off.
+joint-fp8-prefill = ["joint-fp8"]
+# Idle encoding and persistent session generations. Activated by an explicit store.
+joint-checkpoint = ["joint-fp8-prefill"]
 # task dspark-device-loop: the learned DSpark draft head and device-side sampled speculative decoding
 dspark = []
+# Benchmark-only capture of the exact expert placement at a restored document frontier.
+placement-bench = ["dspark"]
 
 [dependencies]
 

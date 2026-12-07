@@ -25,6 +25,22 @@ const PART: usize = 24 * 130 * 4; // bytes of one row's partial state
 /// 12% faster per far visit but ran prefill at the card's power cap (results/2026-11-26-xid79-bisect).
 const FW: usize = 8;
 
+/// Keep the original floating-point reduction boundaries for the capacity and row count.
+fn split_counts(t: usize, segs: &[(ExtentFormat, usize, usize)], total: usize, work_bytes: u64) -> Option<Vec<usize>> {
+    if t == 0 || total == 0 { return None; }
+    let ctas = (3 * t).div_ceil(16 * FW) * 8;
+    let zt = 256usize.div_ceil(ctas).clamp(1, 4).max(segs.len());
+    // split counts in proportion to the extents of each segment
+    let mut zs: Vec<usize> = segs.iter().map(|s| (zt * s.2).div_ceil(total).clamp(1, s.2)).collect();
+    let fixed = t * PART + 2 * t * 24 * 72 + 2 * t * 24 * 132 + 256;
+    let need = |zs: &[usize]| { let a: usize = zs.iter().sum(); fixed + if a > 1 { a * t * PART } else { 0 } };
+    while need(&zs) > work_bytes as usize {
+        let Some((i, _)) = zs.iter().enumerate().filter(|(_, &z)| z > 1).max_by_key(|(_, &z)| z) else { break };
+        zs[i] -= 1;
+    }
+    (need(&zs) <= work_bytes as usize).then_some(zs)
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Far4Stats {
     /// Global visits that used the far/near split, and those that fell back to the tiled kernel.
@@ -96,8 +112,15 @@ impl PrefillFar4 {
     /// prefix of whole extents that every row sees in full beyond the relative-bias window and whose format has a
     /// far kernel: NVFP4 (far_attn_q2), FP8-K/NVFP4-V (far_attn_f8k), FP8 (far_attn_f8, only with `fp8_mid`).
     /// Returns Ok(false) when the split does not apply (the caller then runs the tiled kernel unchanged).
+    #[cfg(feature = "joint-fp8")]
+    pub(crate) fn can_read_joint_prefix(&self, rows: usize, n0: u64, e: u64, last_joint: usize, work: u64) -> bool {
+        if !self.enabled || !self.fp8_mid || self.mid_exact_q != 0 || self.mid_f16_p != 0 || e != 4096 { return false; }
+        let far_count = (n0.saturating_sub(1024) / e) as usize;
+        last_joint < far_count && split_counts(rows, &[(ExtentFormat::Fp8, 0, far_count)], far_count, work).is_some()
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn visit(&mut self, stream: &Stream, x: AttnExt, runs: &[(ExtentFormat, usize)], p0: u64, t: usize, q: u64, bias: u64,
+    pub fn visit(&mut self, stream: &Stream, x: AttnExt, joint: Option<Function>, runs: &[(ExtentFormat, usize)], p0: u64, t: usize, q: u64, bias: u64,
                  gate: u64, sink: u64, pscr: u64, core: u64, lse: u64, o: u64, work: u64, work_bytes: u64) -> Result<bool, String> {
         let e = x.e as u64;
         // every row must see every far key in full, and no far key may be inside the relative-bias window
@@ -117,20 +140,10 @@ impl PrefillFar4 {
             self.stats.fallbacks += u64::from(self.enabled);
             return Ok(false);
         }
-        let ctas = (3 * t).div_ceil(16 * FW) * 8;
-        let zt = 256usize.div_ceil(ctas).clamp(1, 4).max(segs.len());
-        // split counts in proportion to the extents of each segment
-        let mut zs: Vec<usize> = segs.iter().map(|s| (zt * s.2).div_ceil(total).clamp(1, s.2)).collect();
-        let fixed = t * PART + 2 * t * 24 * 72 + 2 * t * 24 * 132 + 256;
-        let need = |zs: &[usize]| { let a: usize = zs.iter().sum(); fixed + if a > 1 { a * t * PART } else { 0 } };
-        while need(&zs) > work_bytes as usize {
-            let Some((i, _)) = zs.iter().enumerate().filter(|(_, &z)| z > 1).max_by_key(|(_, &z)| z) else { break };
-            zs[i] -= 1;
-        }
-        if need(&zs) > work_bytes as usize {
+        let Some(zs) = split_counts(t, &segs, total, work_bytes) else {
             self.stats.fallbacks += 1;
             return Ok(false);
-        }
+        };
         let farb = work;
         let qc = work + (t * PART) as u64;
         let qs = qc + (2 * t * 24 * 64) as u64;
@@ -169,7 +182,7 @@ impl PrefillFar4 {
                         have_mx = true;
                     }
                     let (kern, qa) = if f == ExtentFormat::Fp8KNv4V { (self.attn_f8k, q8c) }
-                        else if f16p { (self.attn_f8hh, q) } else if exact_q { (self.attn_f8h, q) } else { (self.attn_f8, q8c) };
+                        else if f16p { (self.attn_f8hh, q) } else if exact_q { (self.attn_f8h, q) } else { (joint.unwrap_or(self.attn_f8), q8c) };
                     launch!(kern, Dim { smem: FAR_SMEM_F8 as u32, ..grid }, stream; x, qa, q8s, t_, ext0, next, per_, dst).map_err(|e| e.to_string())?;
                     if f == ExtentFormat::Fp8 { self.stats.mid_row_keys += t as u64 * n as u64 * e; } else { self.stats.f8k_row_keys += t as u64 * n as u64 * e; }
                 }
@@ -208,5 +221,26 @@ impl PrefillBlend {
         Ok(PrefillBlend { pair_norm: f("f_blend_pair_norm")?, up_tc: f("f_blend_up_tc")?, pre_attn_wide: f("k_pre_attn_wide")?,
             nv_w13_mt4: { let g = f("k_expert_nvfp4_w13_wide_mt4")?; g.set_max_dynamic_smem(83968).map_err(|e| e.to_string())?; g },
             nv_w2_mt4: f("k_expert_nvfp4_w2_wide_mt4")?, _m: m })
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    #[test]
+    fn original_fp8_frontiers_preserve_partial_order_and_workspace_limits() {
+        let full_arena_work = 1025 * 8 * 24 * 130 * 4;
+        for (rows, count, splits, per) in [(32,7,4,2), (122,15,4,4), (512,15,3,5),
+            (122,235,4,59), (512,235,3,79), (122,254,4,64), (512,254,3,85)] {
+            let result = split_counts(rows, &[(ExtentFormat::Fp8,0,count)], count, full_arena_work).unwrap();
+            assert_eq!(result, vec![splits]);
+            assert_eq!(count.div_ceil(result[0]), per);
+        }
+        let rows = 122;
+        let minimum = rows * PART + 2 * rows * 24 * 72 + 2 * rows * 24 * 132 + 256;
+        let segment = [(ExtentFormat::Fp8,0,15)];
+        assert_eq!(split_counts(rows, &segment, 15, minimum as u64), Some(vec![1]));
+        assert_eq!(split_counts(rows, &segment, 15, minimum as u64 - 1), None);
     }
 }

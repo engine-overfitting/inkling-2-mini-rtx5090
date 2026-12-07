@@ -51,6 +51,10 @@ fn run() -> Result<(), String> {
     let get = |k: &str| m.get(k).cloned().ok_or(format!("--{k} required"));
     let num = |k: &str, d: u64| -> Result<u64, String> { m.get(k).map_or(Ok(d), |x| x.parse().map_err(|_| format!("bad --{k}"))) };
     let snapshot = PathBuf::from(std::env::var_os("INKLING_SNAPSHOT").ok_or("source env.sh")?);
+    #[cfg(feature = "placement-bench")]
+    if m.contains_key("routing-history") {
+        return check_routing_history(snapshot, Path::new(&get("image")?), Path::new(&get("doc")?), num("arena", 27000)?);
+    }
     if m.contains_key("auto") { return run_auto(&m, snapshot); }
     if let Some(n) = m.get("auto-elastic") {
         let n: usize = n.parse().map_err(|_| "bad --auto-elastic")?;
@@ -331,6 +335,69 @@ fn run_auto_elastic(m: &HashMap<String, String>, snapshot: PathBuf, n: usize) ->
     }
     if fail > 0 { return Err(format!("{fail} check(s) failed")); }
     println!("exact_kv_selftest (auto elastic): PASS");
+    Ok(())
+}
+/// Exercises the production policy on two attachments of the same real FP8 image, separated by New Chat.
+#[cfg(feature = "placement-bench")]
+fn check_routing_history(snapshot: PathBuf, image: &Path, doc: &Path, arena_mib: u64) -> Result<(), String> {
+    let cfg = fwd::full_config(snapshot, Dtype::Fp8, fwd::MODEL_CONTEXT_TOKENS, 512, (0..24).collect(), arena_mib);
+    let mut eng = Engine::new_for_serving(cfg, fast_modes(), false, true, fwd::ServingHead::Fp8, false)?;
+    if eng.rt.proj_fmt != [0; 7] { return Err("routing-history check requires BF16 projections".into()); }
+    let docs = read_u32(doc)?;
+    let prefix = docs.get(..4096).ok_or("routing-history requires 4096 document tokens")?;
+    let mut session = Session::new(&mut eng)?;
+    let virgin = eng.bench_placement()?;
+    for chunk in prefix.chunks(512) { session.append(&mut eng, chunk)?; }
+    let short = eng.bench_placement()?;
+    println!("ROUTING_4K {}", short.receipt());
+    if !short.routing_history_is_empty() || eng.residency_stats().is_some() {
+        return Err("fully resident 4k prefill accumulated adaptive routing history".into());
+    }
+    eng.begin_placement_prompt()?;
+    eng.begin_placement_reply()?;
+    drop(session);
+    for attempt in 0..2 {
+        let mut session = Session::new(&mut eng)?;
+        // The client may request generation on its restored base before appending another question.
+        eng.begin_placement_reply()?;
+        let reset = eng.bench_placement()?;
+        println!("ROUTING_RESET pass={attempt} {}", reset.receipt());
+        if !reset.routing_history_is_empty() || !reset.same_eviction_order(&virgin)
+            || eng.exact_kv_state() != Some((0, 0, 0.0)) || eng.residency_stats().is_some() {
+            return Err("new chat retained detached placement, eviction order or adaptive history".into());
+        }
+        eng.attach_residency(ResidencyConfig { resident_bytes: 2048 * MIB, max_rows: 512, mode: ResidencyMode::RouteDma,
+            verify_initial_payload: false, poison_released_slots: false, poison_promotions: false })?;
+        session.attach_image(&mut eng, image)?;
+        eng.settle_serving_image()?;
+        let mounted = eng.bench_placement()?;
+        println!("ROUTING_MOUNT pass={attempt} {}", mounted.receipt());
+        if !mounted.same_eviction_order(&virgin) || !mounted.routing_history_is_empty() ||
+            eng.exact_kv_state().map_or(0, |state| state.0) == 0 {
+            return Err("image did not engage a cold starting placement with clean history".into());
+        }
+        // 8 rows exercise every loop visit. Consume the counts and require an actual residency exchange.
+        eng.begin_placement_prompt()?;
+        let mut swapped = false;
+        for tokens in prefix[..256].chunks(8) {
+            session.append(&mut eng, tokens)?;
+            let pending = eng.bench_placement()?;
+            if pending.pending_hits() == 0 { return Err("active alias recorded no routed tokens".into()); }
+            println!("ROUTING_ACTIVE pass={attempt} {}", pending.receipt());
+            if eng.exact_kv_adapt_check(true)? > 0 {
+                let warmed = eng.bench_placement()?;
+                println!("ROUTING_WARM pass={attempt} {}", warmed.receipt());
+                if warmed.same_eviction_order(&virgin) || warmed.routing_history_is_empty() {
+                    return Err("swaps failed to change the adaptive eviction order".into());
+                }
+                swapped = true;
+                break;
+            }
+        }
+        if !swapped { return Err("active history check failed to exercise a real expert swap".into()); }
+        eng.begin_placement_reply()?;
+    }
+    println!("exact_kv_selftest (routing history): PASS");
     Ok(())
 }
 fn main() { if let Err(e) = run() { eprintln!("exact_kv_selftest: {e}"); std::process::exit(1); } }

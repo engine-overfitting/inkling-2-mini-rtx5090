@@ -15,16 +15,16 @@
 #                                  tokens (8..15, a 16-row exact verify); default 15; 0 = chains stay at --copy L.
 #          --fill 256k | 900k | N  fill the chat with a long document ($CHAT_FILL_DOC, default data/fill.txt) at start.
 set -euo pipefail
-MODE=(); FILL=""; DRAFTER=""; COPY=""; COPYL=7; STREAK=15
+MODE=(); FILL=""; DRAFTER=""; COPY=(); COPYL=7; STREAK=15
 while [ $# -gt 0 ]; do
   case "$1" in
     --fill) FILL="${2:?--fill needs a size, e.g. 256k}"; shift 2 ;;
     --drafter) DRAFTER="${2:?--drafter none|dspark|dflash2|both|alternate}"; shift 2 ;;
-    --dflash2) export CHAT_DFLASH2="${2:?--dflash2 weights path}"; shift 2 ;;
+    --dflash2) export CHAT_DFLASH2="$(realpath -m -- "${2:?--dflash2 weights path}")"; shift 2 ;;
     --width) MODE+=(--width "${2:?--width 1..7}"); shift 2 ;;
     --target-head) MODE+=(--target-head "${2:?--target-head bf16|fp8}"); shift 2 ;;
     --fast-kv) MODE+=(--fast-kv); shift ;;
-    --copy) COPY="--copy ${2:?--copy L (0..7)}"; COPYL="$2"; shift 2 ;;
+    --copy) COPY=(--copy "${2:?--copy L (0..7)}"); COPYL="$2"; shift 2 ;;
     --copy-streak) STREAK="${2:?--copy-streak S (0, or 8..15)}"; shift 2 ;;
     *) echo "unknown option $1"; exit 2 ;;
   esac
@@ -37,12 +37,12 @@ if [ -z "$DRAFTER" ] && [ ! -f "$CHAT_DFLASH2" ]; then
 fi
 if [[ "$DRAFTER" == both || "$DRAFTER" == alternate ]]; then DRAFTER=both; export CHAT_DRAFTER_MODE=alternate; fi
 if [[ -n "$DRAFTER" ]]; then MODE+=(--drafter "$DRAFTER"); fi
-if [ "$DRAFTER" != none ] && [ "$COPYL" != 0 ]; then COPY="$COPY --copy-streak $STREAK"; fi
+if [ "$DRAFTER" != none ] && [ "$COPYL" != 0 ]; then COPY+=(--copy-streak "$STREAK"); fi
 export CHAT_FILL="$FILL"
 export CHAT_ENGINE_COMMIT="${CHAT_ENGINE_COMMIT:-$(git -C "$HERE" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)}"
 mkdir -p "$WS/.cache/chat"
 cd "$HERE"
 setsid nohup "$WS/.venv/bin/python" "$HERE/chat_gui.py" \
-  gpu-run --who chat --why "interactive chat window" --mem 30 --wait 600 -- "$CHAT_BIN" $COPY "${MODE[@]}" \
+  gpu-run --who chat --why "interactive chat window" --mem 30 --wait 600 -- "$CHAT_BIN" "${COPY[@]+"${COPY[@]}"}" "${MODE[@]}" \
   > "$WS/.cache/chat/gui.log" 2>&1 < /dev/null &
 echo "chat window starting (drafter ${DRAFTER:-dflash2}), pid $!; log: $WS/.cache/chat/gui.log"

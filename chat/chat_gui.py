@@ -241,6 +241,7 @@ class Window(QWidget):
         self.pre_rate_cum = self.pre_rate_slice = 0.0
         self.mode = "idle"  # idle | prefill | decode
         self.fill_mode = False
+        self.append_turn = False
         self.fill_off = 0  # char offset into the binder already fed to this chat
         self.fill_body = None
         # task chat-accept-tracker: drafters the engine loaded, the one it runs now, the window's choice, the tracker
@@ -554,6 +555,8 @@ class Window(QWidget):
         return 0
 
     def handle(self, l):
+        if l.startswith(("OK append ", "OK reset ", "DONE ")):
+            self.eng_width = int(acc.kv(l).get("width", self.eng_width))
         if l == "EXIT":
             self.ready = self.busy = False
             self.set_status(self.startup_error or "Engine process exited (see .cache/chat/gui.log). Close this window and start it again.")
@@ -662,7 +665,12 @@ class Window(QWidget):
         if not self.ready or self.busy:
             return
         if self.fill_body is None:
-            self.fill_body = core.binder_body()
+            try:
+                self.fill_body = core.binder_body()
+            except (OSError, UnicodeError) as error:
+                self.warn.setText(str(error))
+                self.warn.show()
+                return
         first = self.first
         need = target - self.ctx
         if need < 2000:
@@ -745,10 +753,11 @@ class Window(QWidget):
         self.ingesting = len(delta) > SLICE
         self.update_buttons()
         self.set_status("Reading your message …")
-        self.send_slice()
+        self.send_slice(begins_turn=True)
 
-    def send_slice(self):
-        self.cmd("append " + " ".join(map(str, self.pending.pop(0))))
+    def send_slice(self, begins_turn=False):
+        command = "append_turn " if self.append_turn and begins_turn else "append "
+        self.cmd(command + " ".join(map(str, self.pending.pop(0))))
 
     def choose_drafter(self):
         """(drafter, assignment) for the next reply. Alternate draws uniformly among the loaded speculative drafters."""
@@ -842,6 +851,8 @@ class Window(QWidget):
     # ---- drafters and the acceptance tracker (task chat-accept-tracker)
     def on_info(self, l):
         f = acc.kv(l)
+        if "append_turn" in f:
+            self.append_turn = f["append_turn"] == "1"
         if "drafters" in f:
             self.loaded = [] if f["drafters"] == "none" else f["drafters"].split(",")
             self.eng_drafter, self.eng_width = f.get("active", "none"), int(f.get("width", 0))

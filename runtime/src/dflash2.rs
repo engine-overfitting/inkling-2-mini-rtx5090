@@ -10,6 +10,7 @@ use crate::cuda::{self, Context, DeviceBuffer, Dim, Event, Function, Module, Str
 use crate::dspark_readout::DeviceProposal;
 use crate::fwd::{DSparkFeatureRows, Engine, D, VOCAB};
 use crate::safetensors::Header;
+use crate::residency::Mapped;
 use std::{fs::File, os::unix::fs::FileExt, path::Path};
 
 pub const BLOCK: usize = 8;
@@ -29,6 +30,9 @@ const CODEBOOK_ROWS: usize = 201024;
 const MASK_ID: u32 = 200056;
 const TILE: usize = 256;
 const MAX_PARTS: usize = (WINDOW + BLOCK).div_ceil(64);
+const SELECT_ROWS: usize = 1 + (BLOCK - 2) * TOPK + (BLOCK - 1) * TOPK;
+const PARTS_BYTES: usize = BLOCK * NH * MAX_PARTS * (HD + 2) * 4;
+const _: () = assert!(SELECT_ROWS * R * 2 <= PARTS_BYTES);
 /// INKLING_DFL_ATTN=scalar: the per-(row, head) warp kernel instead of the shared-tile one
 fn attn_scalar() -> bool { std::env::var("INKLING_DFL_ATTN").is_ok_and(|v| v == "scalar") }
 /// task draft-step-floor, INKLING_DFL_ATTN=mma: df_attn_mma (BF16 tensor cores, same tiles and partials; other bits)
@@ -130,16 +134,21 @@ impl Mat {
 
 struct WeightFile { file: File, header: Header }
 impl WeightFile {
+    fn bf16_section(&self, name: &str, shape: &[usize]) -> Result<(u64, usize), String> {
+        let t = self.header.get(name)?;
+        let bytes = shape.iter().product::<usize>() * 2;
+        if t.dtype != "BF16" || !t.shape.iter().copied().eq(shape.iter().map(|&x| x as u64)) || t.bytes != bytes as u64 {
+            return Err(format!("unexpected DFlash 2 tensor {name}"));
+        }
+        Ok((t.offset, bytes))
+    }
+
     fn load(&self, names: &[(&str, &[usize])]) -> Result<DeviceBuffer, String> {
         let mut sections = Vec::new();
         let mut bytes = 0;
         for &(name, shape) in names {
-            let t = self.header.get(name)?;
-            let n = shape.iter().product::<usize>() * 2;
-            if t.dtype != "BF16" || !t.shape.iter().copied().eq(shape.iter().map(|&x| x as u64)) || t.bytes != n as u64 {
-                return Err(format!("unexpected DFlash 2 tensor {name}"));
-            }
-            sections.push((t.offset, n));
+            let (offset, n) = self.bf16_section(name, shape)?;
+            sections.push((offset, n));
             bytes += n;
         }
         let dst = check(DeviceBuffer::alloc(bytes))?;
@@ -157,6 +166,35 @@ impl WeightFile {
     }
 }
 
+/// Immutable BF16 selector weights. Both allocations expose the same CUDA kernel pointer ABI.
+enum Codebook {
+    Device(DeviceBuffer),
+    Host(Mapped),
+}
+impl Codebook {
+    fn load(file: &WeightFile, name: &str, mapped: bool) -> Result<Self, String> {
+        let shape = [CODEBOOK_ROWS, R];
+        if mapped {
+            let (offset, bytes) = file.bf16_section(name, &shape)?;
+            Ok(Self::Host(Mapped::from_file(&file.file, offset, bytes)?))
+        } else {
+            Ok(Self::Device(file.load(&[(name, &shape)])?))
+        }
+    }
+
+    fn ptr(&self) -> u64 {
+        match self { Self::Device(b) => b.ptr, Self::Host(b) => b.device_ptr() }
+    }
+
+    fn device_bytes(&self) -> usize {
+        match self { Self::Device(b) => b.bytes, Self::Host(_) => 0 }
+    }
+
+    fn host_bytes(&self) -> usize {
+        match self { Self::Device(_) => 0, Self::Host(b) => b.len() }
+    }
+}
+
 struct Layer {
     input: DeviceBuffer, post: DeviceBuffer, q_norm: DeviceBuffer, k_norm: DeviceBuffer,
     qkv: Mat, o: Mat, gate_up: Mat, down: Mat,
@@ -166,7 +204,8 @@ struct Layer {
 struct K {
     norm_rows: Function, add_norm: Function, conv: Function, qk_rope: Function, ctx_rope: Function,
     ring_store: Function, attn: Function, attn_tile: Function, merge: Function, silu: Function, topk_part: Function,
-    topk_merge: Function, select: Function, walk: Function, fill: Function, embed: Function,
+    topk_merge: Function, select: Function, gather_rows: Function, select_packed: Function,
+    walk: Function, fill: Function, embed: Function,
     lin: Function, lin8: Function,
     /// task draft-step-floor: df_lin8_{16,27,36} (bit-identical to lin8, weights prefetched before the PDL wait)
     lin8p: [Function; 3],
@@ -175,9 +214,12 @@ struct K {
 
 pub struct DFlash2Save { rings: Vec<DeviceBuffer>, origin: u64, cursor: u64 }
 
+#[cfg(feature = "placement-bench")]
+pub struct DFlash2HostSave { rings: Vec<Vec<u8>>, origin: u64, cursor: u64, digest: String }
+
 pub struct DFlash2 {
     layers: Vec<Layer>, fc: Mat, hidden_norm: DeviceBuffer, final_norm: DeviceBuffer, wh: Mat,
-    a: DeviceBuffer, b: DeviceBuffer, mask_normed: DeviceBuffer,
+    a: Codebook, b: Codebook, stage_codebook_rows: bool, mask_normed: DeviceBuffer,
     /// per layer [K plane cap x 1024 | V plane cap x 1024] BF16
     rings: Vec<DeviceBuffer>, origin: u64, cursor: u64, max_rows: usize,
     // context scratch
@@ -190,7 +232,9 @@ pub struct DFlash2 {
     ids: DeviceBuffer, path: DeviceBuffer,
     k: K, _module: Module, stream: Stream, done: Event, ctx: Context,
     /// INKLING_DFL_PROF=1: device ms per phase (layers, unembedding, top-16, selector + walk) summed over rounds
-    prof: Option<([Event; 5], [f64; 4], usize)>,
+    prof: Option<([Event; 7], [f64; 6], usize)>,
+    #[cfg(feature = "placement-bench")]
+    selector_digest: bool,
     pub fmt: WFmt,
     /// task draft-step-floor, INKLING_DFL_ATTN_CHECK=1 (with INKLING_DFL_ATTN=mma): every round, every layer, the
     /// attention output of df_attn_tile is computed beside df_attn_mma's and the relative l2 is accumulated
@@ -198,6 +242,17 @@ pub struct DFlash2 {
 }
 
 impl DFlash2 {
+    /// Immutable selector payload that the requested storage mode places outside the device pool.
+    pub fn mapped_selector_bytes_from_env() -> Result<usize, String> {
+        // task joint-kv-default: mapped codebooks are the default (validated 3 seeds x 8 kinds, frees ~196 MiB
+        // with row staging); INKLING_DFL_MAPPED_CODEBOOKS=0 keeps both tables in device memory.
+        match std::env::var("INKLING_DFL_MAPPED_CODEBOOKS").as_deref() {
+            Ok("0") => Ok(0),
+            Err(std::env::VarError::NotPresent) | Ok("" | "1") => Ok(2 * CODEBOOK_ROWS * R * std::mem::size_of::<u16>()),
+            _ => Err("INKLING_DFL_MAPPED_CODEBOOKS expects 0 or 1".into()),
+        }
+    }
+
     /// `max_rows`: the largest feature append (prefill chunk or committed verify rows).
     pub fn load(eng: &Engine, draft: &Path, max_rows: usize) -> Result<Self, String> {
         Self::load_fmt(eng, draft, max_rows, WFmt::from_env()?)
@@ -206,7 +261,17 @@ impl DFlash2 {
         check_weights(draft)?;
         crate::util::start_mark("dflash2: weights sha256 check");
         let ctx = check(Context::new(0))?;
+        let mapped = Self::mapped_selector_bytes_from_env()? != 0;
         let file = WeightFile { file: File::open(draft).map_err(|e| format!("{}: {e}", draft.display()))?, header: Header::read(draft)? };
+        let stage_codebook_rows = match std::env::var("INKLING_DFL_STAGE_CODEBOOK_ROWS").as_deref() {
+            // default: stage rows whenever the codebooks are mapped; =0 reads the mapped rows directly
+            Err(std::env::VarError::NotPresent) | Ok("") => mapped,
+            Ok("0") => false,
+            Ok("1") if mapped => true,
+            Ok("1") => return Err("row staging requires INKLING_DFL_MAPPED_CODEBOOKS=1".into()),
+            _ => return Err("INKLING_DFL_STAGE_CODEBOOK_ROWS expects 0 or 1".into()),
+        };
+        eprintln!("DFL_CODEBOOKS mapped={mapped} staged={stage_codebook_rows}");
         let module = check(Module::load(CUBIN))?;
         let f = |n: &str| check(module.function(n));
         let mut layers = Vec::new();
@@ -233,6 +298,7 @@ impl DFlash2 {
             norm_rows: f("df_norm_rows")?, add_norm: f("df_add_norm")?, conv: f("df_conv")?, qk_rope: f("df_qk_rope")?,
             ctx_rope: f("df_ctx_rope")?, ring_store: f("df_ring_store")?, attn: f("df_attn_parts")?, attn_tile: f("df_attn_tile")?, merge: f("df_attn_merge")?,
             silu: f("df_silu")?, topk_part: f("df_topk_part")?, topk_merge: f("df_topk_merge")?, select: f("df_select")?,
+            gather_rows: f("df_gather_selector_rows")?, select_packed: f("df_select_packed")?,
             walk: f("df_walk")?, fill: f("df_fill")?, embed: f("df_embed")?,
             lin: check(eng.rt.module.function("f_linear_tc1"))?, lin8: check(eng.rt.module.function("f_linear_fp8_tc1"))?,
             lin8p: [f("df_lin8_16")?, f("df_lin8_27")?, f("df_lin8_36")?],
@@ -245,8 +311,9 @@ impl DFlash2 {
             layers, fc: Mat::new(file.load(&[("fc.weight", &[D, 4 * D])])?, D, 4 * D, fmt, eng)?,
             hidden_norm: file.load(&[("hidden_norm.weight", &[D])])?, final_norm: file.load(&[("norm.weight", &[D])])?,
             wh: Mat::new(file.load(&[("candidate_selector.hidden_projection.weight", &[R, D])])?, R, D, WFmt::Bf16, eng)?,
-            a: file.load(&[("candidate_selector.predecessor_codebook", &[CODEBOOK_ROWS, R])])?,
-            b: file.load(&[("candidate_selector.successor_codebook", &[CODEBOOK_ROWS, R])])?,
+            a: Codebook::load(&file, "candidate_selector.predecessor_codebook", mapped)?,
+            b: Codebook::load(&file, "candidate_selector.successor_codebook", mapped)?,
+            stage_codebook_rows,
             mask_normed: alloc(D * 2)?,
             rings: (0..LAYERS).map(|_| alloc(2 * WINDOW * KVS * 2)).collect::<Result<_, _>>()?,
             origin: 0, cursor: 0, max_rows,
@@ -254,13 +321,15 @@ impl DFlash2 {
             anchor_emb: alloc(D * 2)?, residual: alloc(BLOCK * D * 2)?, hidden: alloc(BLOCK * D * 2)?, conv: alloc(BLOCK * D * 2)?,
             proj: alloc(BLOCK * PROJ * 2)?, qkv: alloc(BLOCK * QKV * 2)?, attn: alloc(BLOCK * QS * 2)?,
             delta: alloc(BLOCK * D * 2)?, pair: alloc(BLOCK * 2 * MLP * 2)?, mid: alloc(BLOCK * MLP * 2)?,
-            parts: alloc(BLOCK * NH * MAX_PARTS * (HD + 2) * 4)?, logits: alloc(7 * VOCAB * 2)?,
+            parts: alloc(PARTS_BYTES)?, logits: alloc(7 * VOCAB * 2)?,
             pv: alloc(7 * TK_CHUNKS * TOPK * 4)?, pi: alloc(7 * TK_CHUNKS * TOPK * 4)?, unary: alloc(7 * TOPK * 4)?,
             cand: alloc(7 * TOPK * 4)?, hp: alloc(BLOCK * R * 2)?, scores: alloc(7 * TOPK * TOPK * 4)?,
             q: alloc(7 * VOCAB * 4)?, prev: alloc(7 * TOPK * 4)?, ids: alloc(BLOCK * 4)?, path: alloc(8 * 4)?,
             k, _module: module, stream, done: check(Event::new(false))?, ctx, fmt,
+            #[cfg(feature = "placement-bench")]
+            selector_digest: std::env::var("INKLING_DFL_SELECTOR_DIGEST").as_deref() == Ok("1"),
             prof: if std::env::var("INKLING_DFL_PROF").is_ok_and(|v| v == "1") {
-                Some(([check(Event::new(true))?, check(Event::new(true))?, check(Event::new(true))?, check(Event::new(true))?, check(Event::new(true))?], [0.0; 4], 0))
+                Some(([check(Event::new(true))?, check(Event::new(true))?, check(Event::new(true))?, check(Event::new(true))?, check(Event::new(true))?, check(Event::new(true))?, check(Event::new(true))?], [0.0; 6], 0))
             } else { None },
             attn_check: if std::env::var("INKLING_DFL_ATTN_CHECK").is_ok_and(|v| v == "1") {
                 Some((alloc(BLOCK * NH * MAX_PARTS * (HD + 2) * 4)?, alloc(BLOCK * QS * 2)?, Vec::new(), 0))
@@ -281,15 +350,21 @@ impl DFlash2 {
         Ok(s)
     }
 
+    pub fn selector_device_bytes(&self) -> usize { self.a.device_bytes() + self.b.device_bytes() }
+    pub fn selector_host_bytes(&self) -> usize { self.a.host_bytes() + self.b.host_bytes() }
+
+    /// Device-resident weights. Mapped selector payload is accounted separately.
     pub fn weight_bytes(&self) -> usize {
         self.layers.iter().map(|l| [&l.input, &l.post, &l.q_norm, &l.k_norm, &l.aconv_base, &l.mconv_base].iter().map(|b| b.bytes).sum::<usize>()
             + [&l.qkv, &l.o, &l.gate_up, &l.down, &l.aconv, &l.mconv].iter().map(|m| m.bytes()).sum::<usize>()).sum::<usize>()
-            + self.fc.bytes() + self.wh.bytes() + self.hidden_norm.bytes + self.final_norm.bytes + self.a.bytes + self.b.bytes
+            + self.fc.bytes() + self.wh.bytes() + self.hidden_norm.bytes + self.final_norm.bytes + self.selector_device_bytes()
     }
     pub fn state_bytes(&self) -> usize {
         self.rings.iter().map(|b| b.bytes).sum::<usize>()
-            + [&self.cfeat, &self.ckv, &self.residual, &self.hidden, &self.conv, &self.proj, &self.qkv, &self.attn, &self.delta,
-               &self.pair, &self.mid, &self.parts, &self.logits, &self.q].iter().map(|b| b.bytes).sum::<usize>()
+            + [&self.mask_normed, &self.anchor_emb, &self.cfeat, &self.ckv, &self.residual, &self.hidden, &self.conv, &self.proj, &self.qkv, &self.attn, &self.delta,
+               &self.pair, &self.mid, &self.parts, &self.logits, &self.pv, &self.pi, &self.unary, &self.cand,
+               &self.hp, &self.scores, &self.q, &self.prev, &self.ids, &self.path].iter().map(|b| b.bytes).sum::<usize>()
+            + self.attn_check.as_ref().map_or(0, |(parts, merged, _, _)| parts.bytes + merged.bytes)
     }
     pub fn cursor(&self) -> u64 { self.cursor }
     pub fn stream(&self) -> &Stream { &self.stream }
@@ -333,6 +408,44 @@ impl DFlash2 {
         for (r, b) in self.rings.iter().zip(&s.rings) { check(cuda::memcpy_dtod_async(r.ptr, b.ptr, r.bytes, &self.stream))?; }
         check(self.stream.synchronize())?;
         self.origin = s.origin; self.cursor = s.cursor;
+        Ok(())
+    }
+
+    /// Benchmark-only backing for the five immutable restart rings outside the target arena.
+    #[cfg(feature = "placement-bench")]
+    pub fn bench_save_host(&self) -> Result<DFlash2HostSave, String> {
+        check(self.ctx.bind())?;
+        check(self.stream.synchronize())?;
+        let mut rings = Vec::with_capacity(self.rings.len());
+        for ring in &self.rings {
+            let mut bytes = vec![0; ring.bytes];
+            check(cuda::memcpy_dtoh(&mut bytes, ring.ptr))?;
+            rings.push(bytes);
+        }
+        let digest = crate::session_image::hex(&crate::session_image::hash_parts(
+            &rings.iter().map(Vec::as_slice).collect::<Vec<_>>())?);
+        println!("DRAFT_HOST_SNAPSHOT stage=save origin={} cursor={} bytes={} digest={digest}",
+                 self.origin, self.cursor, rings.iter().map(Vec::len).sum::<usize>());
+        Ok(DFlash2HostSave { rings, origin: self.origin, cursor: self.cursor, digest })
+    }
+
+    #[cfg(feature = "placement-bench")]
+    pub fn bench_restore_host(&mut self, saved: &DFlash2HostSave) -> Result<(), String> {
+        check(self.ctx.bind())?;
+        check(self.stream.synchronize())?;
+        if saved.rings.len() != self.rings.len() { return Err("DFlash host checkpoint ring count changed".into()); }
+        let mut readback = Vec::new();
+        for (ring, bytes) in self.rings.iter().zip(&saved.rings) {
+            if ring.bytes != bytes.len() { return Err("DFlash host checkpoint ring size changed".into()); }
+            check(cuda::memcpy_htod(ring.ptr, bytes))?;
+            readback.resize(bytes.len(), 0);
+            check(cuda::memcpy_dtoh(&mut readback, ring.ptr))?;
+            if readback != *bytes { return Err("DFlash host checkpoint readback differs".into()); }
+        }
+        self.origin = saved.origin;
+        self.cursor = saved.cursor;
+        println!("DRAFT_HOST_SNAPSHOT stage=restore origin={} cursor={} bytes={} digest={} readback=exact",
+                 self.origin, self.cursor, saved.rings.iter().map(Vec::len).sum::<usize>(), saved.digest);
         Ok(())
     }
 
@@ -382,6 +495,8 @@ impl DFlash2 {
         let emb = eng.dspark_anchor_embedding(anchor)?;
         let gamma = eng.dspark_embed_norm()?;
         let st = &self.stream;
+        #[cfg(feature = "placement-bench")]
+        eng.mark_alias_draft(st,true)?;
         let k = &self.k;
         let g = |x: usize, y: usize, z: usize, b: u32| Dim::new((x as u32, y as u32, z as u32), b, 0);
         check(unsafe { cuda::memcpy_htod_async(self.anchor_emb.ptr, emb.as_ptr(), D * 2, st) })?;
@@ -506,20 +621,41 @@ impl DFlash2 {
         // selector
         let hp = self.hp.ptr;
         self.linear(h1, D, &self.wh, 0, R, D, 7, hp, R, 0)?;
-        let (a, b, ids, sc, rl) = (self.a.ptr, self.b.ptr, self.ids.ptr, self.scores.ptr, R as i64);
-        check(dl!(k.select, g(7, TOPK, 1, 512), st; hp, rl, a, b, cd, un, ids, sc))?;
+        let (a, b, ids, sc, rl) = (self.a.ptr(), self.b.ptr(), self.ids.ptr, self.scores.ptr, R as i64);
+        if let Some((e, _, _)) = &self.prof { check(e[4].record(st))?; }
+        if self.stage_codebook_rows {
+            // Attention has finished with its partials on this stream. Reuse them for the selected BF16 rows.
+            let packed = self.parts.ptr;
+            check(dl!(k.gather_rows, g(SELECT_ROWS.div_ceil(4), 1, 1, 128), st; a, b, cd, ids, packed))?;
+            check(dl!(k.select_packed, g(7, TOPK, 1, 512), st; hp, rl, packed, un, sc))?;
+        } else {
+            check(dl!(k.select, g(7, TOPK, 1, 512), st; hp, rl, a, b, cd, un, ids, sc))?;
+        }
+        if let Some((e, _, _)) = &self.prof { check(e[5].record(st))?; }
         let (q, prev, pos0, steps_i, path) = (self.q.ptr, self.prev.ptr, self.cursor + 1, steps as i32, self.path.ptr);
         check(dl!(k.walk, g(1, 1, 1, 32), st; sc, cd, q, vocab_l, prev, ids, seed, pos0, steps_i, path))?;
-        if let Some((e, _, _)) = &self.prof { check(e[4].record(st))?; }
+        if let Some((e, _, _)) = &self.prof { check(e[6].record(st))?; }
         let mut bytes = [0u8; 32];
+        #[cfg(feature = "placement-bench")]
+        eng.mark_alias_draft(st,false)?;
         check(st.synchronize())?;
         if let Some((e, acc, n)) = &mut self.prof {
-            for i in 0..4 { acc[i] += check(Event::elapsed_ms(&e[i], &e[i + 1]))? as f64; }
+            for i in 0..6 { acc[i] += check(Event::elapsed_ms(&e[i], &e[i + 1]))? as f64; }
             *n += 1;
         }
         check(cuda::memcpy_dtoh(&mut bytes, self.ids.ptr))?;
         let ids: Vec<u32> = (1..=steps).map(|j| u32::from_le_bytes(bytes[4 * j..4 * j + 4].try_into().unwrap())).collect();
         if ids.iter().any(|&t| t as usize >= VOCAB) { return Err(format!("DFlash 2: invalid draft ids {ids:?}")); }
+        #[cfg(feature = "placement-bench")]
+        if self.selector_digest {
+            let digest = |b: &DeviceBuffer| -> Result<String, String> {
+                let mut data = vec![0u8; b.bytes];
+                check(cuda::memcpy_dtoh(&mut data, b.ptr))?;
+                Ok(crate::session_image::hex(&crate::session_image::hash_parts(&[&data])?))
+            };
+            println!("DFL_SELECTOR_DIGEST cursor={} anchor={anchor} steps={steps} seed={seed} ids={ids:?} logits={} candidates={} unary={} scores={} q={}",
+                self.cursor, digest(&self.logits)?, digest(&self.cand)?, digest(&self.unary)?, digest(&self.scores)?, digest(&self.q)?);
+        }
         Ok(DeviceProposal { ids, q_rows: self.q.ptr, ids_ptr: self.ids.ptr + 4 })
     }
 
@@ -561,7 +697,7 @@ impl Drop for DFlash2 {
         if let Some((_, acc, n)) = &self.prof {
             if *n > 0 {
                 let m = |i: usize| acc[i] / *n as f64;
-                println!("DFL_PROF rounds={n} layers_ms={:.3} unembed_ms={:.3} topk_ms={:.3} select_walk_ms={:.3}", m(0), m(1), m(2), m(3));
+                println!("DFL_PROF rounds={n} layers_ms={:.3} unembed_ms={:.3} topk_ms={:.3} select_walk_ms={:.3} df_select_ms={:.6}", m(0), m(1), m(2), m(3)+m(4)+m(5), m(4));
             }
         }
         if let Some((_, _, v, _)) = &self.attn_check {

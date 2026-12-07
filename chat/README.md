@@ -16,12 +16,13 @@ window and go into the message as `<attached_file>` blocks. Live meters show dec
 tokens / capacity, all from engine events. "Fill context" appends a long document of your own (`CHAT_FILL_DOC`,
 default `data/fill.txt`) as a user turn, to feel the speed at long context.
 
-**Engine defaults.** FP8 keys and values for the whole session, an FP8 output layer shared by the model and the
-drafter, cold experts moved to pinned host memory when the card fills, DFlash 2 at width 3. `--fast-kv` switches to
-NVFP4 far values under memory pressure (the earlier long-context default: faster near 1M, 1.21 – 1.24x the noise
-floor); `--target-head bf16` keeps the original output weights (scores byte-identical to the reference).
+**Engine defaults.** FP8 keys and values for the whole session, losslessly packed past 700,000 rows when experts
+would otherwise have to leave the card (same tokens out; `INKLING_JOINT_FP8=0` turns it off); an FP8 output layer
+shared by the model and the drafter; cold experts read from pinned host memory when the card fills; DFlash 2 with a
+draft width of 3 below 700,000 rows and 5 at or above. `--target-head bf16` keeps the original output weights.
+`--fast-kv` uses lossy NVFP4 far values instead of the packed format (1.21 – 1.24x the noise floor).
 
-**Speculative decoding.** A reply runs rounds: the drafter proposes up to *w* tokens (default width 3), one multi-row
+**Speculative decoding.** A reply runs rounds: the drafter proposes up to *w* tokens (3, or 5 at long context), one multi-row
 step of the model verifies them exactly (residual sampling on the device), the accepted tokens plus one bonus or
 correction token are committed. The drafter only proposes; the output distribution is the model's.
 - *DFlash 2* is the default drafter: it has the best mean tok/s over the measured texts and contexts. It is a

@@ -13,6 +13,7 @@
 //!                                                (synthetic p / q rows, no model)
 //!   --prompts a.u32,b.u32 --names a,b --seeds 1,2,3 --widths 0,3,5,7 --max-new 512 --window 16384
 //!   --verify device|host  --out DIR
+//!   Omit --widths to use the live KV-length default; --width N fixes one width.
 //!   --widths ...,98                    task spec-width-control: width chosen per round (width_ctl.rs); --ctl-carry 1
 //!   --drafter dflash2 --dflash2 PATH   DFlash 2 is the serving default. Its local weights are SHA-256 checked.
 //!                                       Use --drafter dspark or --drafter alternate for explicit comparison arms.
@@ -202,6 +203,15 @@ const PROPOSE: u64 = 0x6472_6166_742d_7431;
 
 struct Args(HashMap<String, String>);
 impl Args {
+    fn widths(&self, drafter: &str) -> Result<(Vec<usize>, bool), String> {
+        let requested = self.0.get("width").or_else(|| self.0.get("widths"));
+        let length_default = drafter != "none" && requested.is_none();
+        let widths = match requested {
+            Some(value) => list(value)?,
+            None => vec![if length_default { spec_loop::default_width_for(0) } else { 0 }],
+        };
+        Ok((widths, length_default))
+    }
     fn parse() -> Result<Self, String> {
         let v: Vec<String> = std::env::args().skip(1).collect();
         let mut a = HashMap::new();
@@ -358,11 +368,16 @@ fn parity_env() -> bool { std::env::var_os("INKLING_DSPARK_PARITY").is_some_and(
 
 // ------------------------------------------------------------------ the model runs
 struct Draft { ctx: Option<DSparkContext>, query: Option<DSparkQuery>, readout: Option<DSparkReadout>, ver: DeviceVerifier,
-    dfl: Option<DFlash2> }
+    dfl: Option<DFlash2>,
+    #[cfg(feature = "placement-bench")]
+    host_draft_snapshot: bool,
+}
 
 struct CtxSave {
     dspark: Option<inkling_rt::dspark_context::ContextSave>,
     dflash2: Option<inkling_rt::dflash2::DFlash2Save>,
+    #[cfg(feature = "placement-bench")]
+    dflash2_host: Option<inkling_rt::dflash2::DFlash2HostSave>,
 }
 impl Draft {
     fn append(&mut self, f: &inkling_rt::fwd::DSparkFeatureRows<'_>, rows: usize) -> Result<(), String> {
@@ -376,12 +391,23 @@ impl Draft {
         Ok(())
     }
     fn save(&self) -> Result<CtxSave, String> {
+        #[cfg(feature = "placement-bench")]
+        if self.host_draft_snapshot {
+            let draft = self.dfl.as_ref().ok_or("host draft snapshot requires DFlash 2")?;
+            return Ok(CtxSave { dspark: None, dflash2: None, dflash2_host: Some(draft.bench_save_host()?) });
+        }
         Ok(CtxSave {
             dspark: self.ctx.as_ref().map(DSparkContext::save).transpose()?,
             dflash2: self.dfl.as_ref().map(DFlash2::save).transpose()?,
+            #[cfg(feature = "placement-bench")]
+            dflash2_host: None,
         })
     }
     fn restore(&mut self, s: &CtxSave) -> Result<(), String> {
+        #[cfg(feature = "placement-bench")]
+        if let Some(saved) = &s.dflash2_host {
+            return self.dfl.as_mut().ok_or("host draft restore requires DFlash 2")?.bench_restore_host(saved);
+        }
         if let (Some(d), Some(saved)) = (&mut self.ctx, &s.dspark) { d.restore(saved)?; }
         if let (Some(d), Some(saved)) = (&mut self.dfl, &s.dflash2) { d.restore(saved)?; }
         Ok(())
@@ -422,6 +448,17 @@ fn four_condition_sweep_balances_period_and_carryover() {
     assert_eq!(pairs.len(), 12);
 }
 
+#[test]
+fn only_unset_neural_width_tracks_context() {
+    let mut args = Args(HashMap::new());
+    assert_eq!(args.widths("none").unwrap(), (vec![0], false));
+    assert_eq!(args.widths("dflash2").unwrap(), (vec![3], true));
+    args.0.insert("widths".into(), "3,5,98".into());
+    assert_eq!(args.widths("dflash2").unwrap(), (vec![3, 5, 98], false));
+    args.0.insert("width".into(), "2".into());
+    assert_eq!(args.widths("dflash2").unwrap(), (vec![2], false));
+}
+
 fn run() -> Result<(), String> {
     let a = Args::parse()?;
     let mode = a.get("mode")?;
@@ -437,10 +474,7 @@ fn run() -> Result<(), String> {
     let dflash_path = spec_loop::dflash2_path(a.0.get("dflash2").map(Path::new));
     let preferred = spec_loop::Drafter::default();
     let drafter = a.or("drafter", preferred.name().to_owned())?;
-    let default_width = if drafter == "none" { 0 } else {
-        spec_loop::Drafter::parse(&drafter).unwrap_or(preferred).default_width()
-    };
-    let widths: Vec<usize> = list(&a.or("widths", default_width.to_string())?)?;
+    let (widths, length_default) = a.widths(&drafter)?;
     let max_new: usize = a.or("max-new", 512)?;
     if max_new == 0 { return Err("--max-new must be positive".into()); }
     // Opt in with --max-thinking N: --max-new then budgets the answer alone.
@@ -476,6 +510,10 @@ fn run() -> Result<(), String> {
     fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     // task copy-proposer-e2e: copy settings alternate inside each (prompt, seed, width); [0] = the default path only
     let copy_ls: Vec<usize> = list(&a.or("copy-ls", "15".to_string())?)?;
+    let joint_copy_cap7 = a.or::<u32>("joint-copy-cap7", 0)? == 1;
+    if joint_copy_cap7 && !cfg!(feature = "joint-fp8") {
+        return Err("--joint-copy-cap7 requires a joint-fp8 comparison build".into());
+    }
     let counterbalance = a.or::<u32>("counterbalance", 0)? == 1;
     let conditions: Vec<_> = widths.iter().flat_map(|w| copy_ls.iter().map(move |l| (*w, *l))).collect();
     let copy_k: usize = a.or("copy-k", 8)?;
@@ -490,6 +528,21 @@ fn run() -> Result<(), String> {
     let cell_gap_ms: u64 = a.or("cell-gap-ms", 0u64)?;
     let cell_cool_c: u32 = a.or("cell-cool-c", 0u32)?;
     let copy_on = copy_ls.iter().any(|&l| l > 0);
+    let placement_mode = a.or("placement-mode", String::new())?;
+    if !placement_mode.is_empty() {
+        if !cfg!(feature = "placement-bench") || !matches!(placement_mode.as_str(), "fresh" | "other") {
+            return Err("--placement-mode fresh|other requires the placement-bench feature".into());
+        }
+        if widths.len() != 1 || seeds.len() != 1 || copy_ls.len() != 1 || drafter != "dflash2" {
+            return Err("placement benchmark needs one DFlash2 width, seed and copy policy per process".into());
+        }
+        if placement_mode == "other" {
+            let mut seen = std::collections::HashSet::new();
+            for p in &prompts {
+                if !seen.insert(read_u32(p)?) { return Err("other-prompt control must use distinct tokenized prompts".into()); }
+            }
+        }
+    }
     // diagnosis: synchronize between the draft phases to time append / query / readout apart
     let prof = std::env::var_os("INKLING_DSPARK_PROF").is_some_and(|v| v == "1");
     let mut prof_ms = [0f64; 3];
@@ -611,12 +664,20 @@ fn run() -> Result<(), String> {
         } else { None },
         ver: DeviceVerifier::load()?,
         dfl: None,
+        #[cfg(feature = "placement-bench")]
+        host_draft_snapshot: match a.or::<u32>("placement-host-draft-snapshot", 0)? {
+            0 => false,
+            1 if !placement_mode.is_empty() && drafter == "dflash2" => true,
+            _ => return Err("--placement-host-draft-snapshot requires placement-bench with DFlash 2".into()),
+        },
     };
     if dflash {
         let path = dflash_path.as_deref().ok_or("set --dflash2 PATH for DFlash 2 weights")?;
         let f = DFlash2::load(&eng, path, tmax).map_err(|e|
             format!("DFlash 2 at {}: {e}; provide valid --dflash2 PATH or start with --drafter dspark", path.display()))?;
         println!("DFLASH2 fmt={:?} weight_mib={:.1} state_mib={:.1}", f.fmt, f.weight_bytes() as f64 / MIB as f64, f.state_bytes() as f64 / MIB as f64);
+        println!("DFLASH2_BUFFERS weight_device_bytes={} state_device_bytes={} selector_device_bytes={} selector_pinned_host_bytes={}",
+                 f.weight_bytes(), f.state_bytes(), f.selector_device_bytes(), f.selector_host_bytes());
         d.dfl = Some(f);
     }
     if let Some(q) = d.query.as_mut() { q.allow_partial_history = true; }
@@ -632,6 +693,12 @@ fn run() -> Result<(), String> {
     let doc = if mode == "prefill" && a.0.contains_key("doc") { Some(read_u32(Path::new(&a.get("doc")?))?) } else { None };
     let ctx_len: usize = a.or("ctx", 4096)?;
     let doc_snap = if image { Some(session.snapshot(&mut eng)?.0) } else { None };
+    #[cfg(feature = "placement-bench")]
+    if !placement_mode.is_empty() {
+        println!("PLACEMENT stage=prefeed cell=0 prompt=prefix mode={} {}", placement_mode, eng.bench_placement()?.receipt());
+    }
+    #[cfg(feature = "placement-bench")]
+    let hit_probe = a.or::<u32>("placement-hit-probe", 0)? == 1;
     // --bulk FILE --bulk-len L: build the document by prefill (no draft taps); --feed FILE --feed-off O
     // --feed-len F: then teacher-force F more document rows with taps so the draft window is full before
     // the prompts. Both are done once; every prompt starts from that state.
@@ -665,12 +732,27 @@ fn run() -> Result<(), String> {
     let mut cells = BufWriter::new(File::create(out.join("cells.jsonl")).map_err(|e| e.to_string())?);
     let mut cell = 0usize;
     let mut plain_pit: Vec<f64> = Vec::new();
+    #[cfg(feature = "placement-bench")]
+    let mut base_placement = None;
     for (pi, p) in prompts.iter().enumerate() {
         let ids = read_u32(p)?;
         // ---- build the prompt state once: target snapshot + draft context copy
         if let Some((id, save)) = &doc_state { session.restore(&mut eng, *id)?; d.restore(save)?; }
         else if let Some(id) = doc_snap { session.restore(&mut eng, id)?; } else { session = Session::new(&mut eng)?; }
+        #[cfg(feature = "placement-bench")]
+        if !placement_mode.is_empty() {
+            if let Some(base) = &base_placement {
+                if placement_mode == "fresh" { eng.bench_restore_placement(base)?; }
+                else { eng.bench_clear_graphs()?; }
+            } else {
+                eng.bench_clear_graphs()?;
+            }
+            let observed = eng.bench_placement()?;
+            println!("PLACEMENT stage=document cell={pi} prompt={} mode={} {}", names[pi], placement_mode, observed.receipt());
+            if base_placement.is_none() { base_placement = Some(observed); }
+        }
         let pre = Instant::now();
+        eng.begin_placement_prompt()?;
         let mut fed: Vec<u32> = Vec::new();
         if let Some(doc) = &doc {
             let n_doc = ctx_len.saturating_sub(ids.len()).min(doc.len());
@@ -712,6 +794,7 @@ fn run() -> Result<(), String> {
             let active_drafter = if active_dflash { "dflash2" } else if dspark { "dspark" } else { "none" };
             let wctl = if active_dflash { &mut df_ctl } else { &mut ds_ctl };
             for (period, (width, copy_l)) in cell_order(&conditions, pi + si, counterbalance).into_iter().enumerate() {
+                let width = if length_default { spec_loop::default_width_for(context) } else { width };
                 // task copy-chain-15: --cell-gap-ms G idles G ms before every cell (outside the timed region), so a long
                 // benchmark hold runs in duty cycles and the card cools between cells
                 if cell_gap_ms > 0 {
@@ -729,6 +812,10 @@ fn run() -> Result<(), String> {
                     }
                 }
                 session.restore(&mut eng, prompt_snap)?;
+                #[cfg(feature = "placement-bench")]
+                if !placement_mode.is_empty() {
+                    println!("PLACEMENT stage=before cell={cell} prompt={} mode={} {}", names[pi], placement_mode, eng.bench_placement()?.receipt());
+                }
                 if let Some(ix) = cidx.as_mut() { ix.truncate(prompt_log_len); }
                 let (mut copy_rounds, mut copy_sub, mut copy_acc, mut copy_cpu_ns) = (0usize, 0usize, 0usize, 0u128);
                 // task copy-chain-15: the streak rule of this arm (None: chains of up to copy_l in every copy round)
@@ -739,7 +826,9 @@ fn run() -> Result<(), String> {
                 let policy = Sampling::Temperature { t: 1.0, seed };
                 DECIDE_NS.store(0, Ordering::Relaxed);
                 let dec = Instant::now();
+                eng.begin_placement_reply()?;
                 let (mut emitted, _) = session.generate(&mut eng, 1, policy, &[EOS])?;
+                let first_token_ms = dec.elapsed().as_secs_f64() * 1e3;
                 let mut budget = natural_budget;
                 if let Some(b) = &mut budget { b.observe(&emitted); }
                 let mut ph = phase_after(0, &emitted);
@@ -816,7 +905,7 @@ fn run() -> Result<(), String> {
                             if c / e < best.0 { best = (c / e, w); }
                         }
                         if best.1 == 0 && ad_since >= 16 { 2 } else { best.1 }
-                    } else if width == WCTL { wctl.choose(pos) } else { width };
+                    } else if width == WCTL { wctl.choose(pos) } else if length_default { spec_loop::default_width_for(pos) } else { width };
                     if (wr == 0 && left >= 2) || (budget.is_some() && (left == 1 || pos + 8 > capacity)) {
                         // plain step through the verify path with draft taps (k = 0: the bonus draw on the device)
                         let t = Instant::now();
@@ -847,10 +936,11 @@ fn run() -> Result<(), String> {
                             (l, Some(ix)) if l > 0 => {
                                 let tc = Instant::now();
                                 ix.sync(&session.tokens);
+                                let cap = if joint_copy_cap7 && (n_round as u64) >= inkling_rt::fwd::LONG_KV_FRONTIER { 7 } else { l };
                                 let r = match streak.as_ref() {
-                                    None => ix.propose(l.min(left - 1)).map(|(k, c)| (k, c.to_vec())),
+                                    None => ix.propose(l.min(left - 1)).map(|(k, c)| (k, c[..c.len().min(cap)].to_vec())),
                                     Some(st) => ix.propose_src(l.min(left - 1)).map(|(k, s, c)| {
-                                        let c = &c[..st.cap(n_round, s, c.len())];
+                                        let c = &c[..st.cap(n_round, s, c.len()).min(cap)];
                                         copy_src = Some((s, c.len()));
                                         (k, c.to_vec())
                                     }),
@@ -1018,12 +1108,17 @@ fn run() -> Result<(), String> {
                     phase_tok[p_now] += new.len();
                     phase_steps[p_now] += 1;
                     phase_ms[p_now] += round_ms;
-                    writeln!(tsv, "{cell}\t{}\t{seed}\t{width}\t{rounds}\t{pos}\t{ph}\t{sub}\t{ver}\t{acc}\t{}\t{dms:.4}\t{vms:.4}\t{decide_ms:.4}\t{round_ms:.4}\t{}\t{copy_l}\t{copy_k_round}",
+                    let reported_width = if length_default { wr } else { width };
+                    writeln!(tsv, "{cell}\t{}\t{seed}\t{reported_width}\t{rounds}\t{pos}\t{ph}\t{sub}\t{ver}\t{acc}\t{}\t{dms:.4}\t{vms:.4}\t{decide_ms:.4}\t{round_ms:.4}\t{}\t{copy_l}\t{copy_k_round}",
                         names[pi], new.len(), new.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")).map_err(|e| e.to_string())?;
                     ph = phase_after(ph, &new);
                     if let Some(b) = &mut budget { b.observe(&new); ph = b.phase; }
                     rounds += 1; verified += ver; accepted += acc;
                     emitted.extend(new);
+                    #[cfg(feature = "placement-bench")]
+                    if hit_probe && rounds <= 3 {
+                        println!("PLACEMENT_HITS cell={cell} rounds={rounds} rows={} {}", sub+1, eng.bench_placement()?.receipt());
+                    }
                 }
                 let dec_s = dec.elapsed().as_secs_f64();
                 if prof { println!("PROF cell {cell} width {width} rounds {rounds} ms/round: append-wait {:.3} query {:.3} readout {:.3}",
@@ -1045,7 +1140,15 @@ fn run() -> Result<(), String> {
                         b.stop_reason(emitted.last() == Some(&EOS), emitted.len()))
                 } else { line };
                 let line = format!("{},\"drafter\":\"{drafter}\",\"active_drafter\":\"{active_drafter}\",\"period\":{period}}}", &line[..line.len() - 1]);
+                let line = if !placement_mode.is_empty() {
+                    format!("{},\"first_token_ms\":{first_token_ms:.4},\"first_token\":{},\"prefill_ms\":{:.4}}}",
+                            &line[..line.len()-1], emitted[0], prefill_s * 1000.0)
+                } else { line };
                 println!("CELL {line}");
+                #[cfg(feature = "placement-bench")]
+                if !placement_mode.is_empty() {
+                    println!("PLACEMENT stage=after cell={cell} prompt={} mode={} {}", names[pi], placement_mode, eng.bench_placement()?.receipt());
+                }
                 if let Some(st) = eng.fused_repair_status() { println!("FUSED_CELL cell={} {st}", cell); }
                 if let Some(x) = eng.exact_kv_state() { println!("EXACT_CELL cell={} (cold, events, ms)={x:?}", cell); }
                 if let Some(x) = eng.exact_kv_adapt_stats() { println!("ADAPT_CELL cell={} {x:?}", cell); }
